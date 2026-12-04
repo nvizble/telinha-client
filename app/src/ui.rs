@@ -56,6 +56,7 @@ pub struct Telinha {
     app_icon: crate::app_icon::State,
     update_state: crate::updates::State,
     update_installing: bool,
+    farewell: crate::preferences::FarewellNotice,
     generation: u64,
     connection: Connection,
     focus: FocusHandle,
@@ -77,6 +78,7 @@ pub struct Telinha {
     streams: Vec<RemoteStream>,
     stream_selection: crate::stream_selection::Selection,
     gallery: bool,
+    gallery_page: usize,
     screen_images: HashMap<String, Arc<RenderImage>>,
     cameras: Vec<RemoteStream>,
     camera_images: HashMap<String, Arc<RenderImage>>,
@@ -151,6 +153,7 @@ impl Telinha {
             app_icon: crate::app_icon::State::default(),
             update_state: crate::updates::State::Idle,
             update_installing: false,
+            farewell: crate::preferences::FarewellNotice::load(crate::preferences::directory()),
             generation: 0,
             connection: Connection::Home,
             focus: cx.focus_handle(),
@@ -172,6 +175,7 @@ impl Telinha {
             streams: vec![],
             stream_selection: crate::stream_selection::Selection::default(),
             gallery: false,
+            gallery_page: 0,
             screen_images: HashMap::new(),
             cameras: vec![],
             camera_images: HashMap::new(),
@@ -524,22 +528,27 @@ impl Telinha {
                             self.camera_focus_title = stream.title.clone();
                             self.sync_camera_focus();
                         }
-                        self.cameras.retain(|s| s.id != id);
-                        self.cameras.push(stream);
+                        if let Some(old) = self.cameras.iter_mut().find(|s| s.id == id) {
+                            *old = stream;
+                        } else {
+                            self.cameras.push(stream);
+                        }
                         continue;
                     }
                     let selected = self.stream_selection.added(&stream);
-                    self.streams.retain(|s| s.id != id);
-                    self.streams.push(stream);
+                    if let Some(old) = self.streams.iter_mut().find(|s| s.id == id) {
+                        *old = stream;
+                    } else {
+                        self.streams.push(stream);
+                    }
                     if selected {
                         self.sync_stream_selection(cx);
                     }
                 }
                 Event::StreamPaused(id) => {
                     self.drop_screen_image(&id, cx);
-                    self.drop_camera_image(&id, cx);
-                    if self.stream_selection.removed(&id) {
-                        self.stream_selection.recover(&self.streams, &id);
+                    self.clear_camera_image(&id, cx);
+                    if self.stream_selection.track() == Some(&id) {
                         self.sync_stream_selection(cx);
                     }
                 }
@@ -654,7 +663,8 @@ impl Telinha {
                 changed = true;
             }
         }
-        if self.local_preview || self.gallery && self.publishing.is_some() {
+        self.refresh_watch_plan(cx);
+        if self.local_preview || self.gallery && self.own_screen_visible() {
             if let Some(frame) = self.backend.media.preview.take()
                 && let Some(buffer) =
                     image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
@@ -683,7 +693,7 @@ impl Telinha {
         let screen_frames = std::mem::take(&mut *self.backend.media.screens.lock());
         for (id, frame) in screen_frames {
             if self.gallery
-                && self.streams.iter().any(|s| s.id == id)
+                && self.backend.media.watching.borrow().contains(&id)
                 && let Some(buffer) =
                     image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
             {
@@ -696,7 +706,7 @@ impl Telinha {
         }
         let camera_frames = std::mem::take(&mut *self.backend.media.cameras.lock());
         for (id, frame) in camera_frames {
-            let known = self.cameras.iter().any(|camera| camera.id == id)
+            let known = self.backend.media.watching.borrow().contains(&id)
                 || self
                     .camera_publishing
                     .as_ref()
@@ -890,6 +900,9 @@ impl Telinha {
             },
             None => None,
         };
+        if id.is_none() {
+            self.gallery_page = 0;
+        }
         self.set_gallery(false, cx);
         self.clear_camera_focus();
         self.local_preview = false;
@@ -899,6 +912,42 @@ impl Telinha {
         }
         self.stream_selection.choose(stream.as_ref());
         self.sync_stream_selection(cx);
+    }
+
+    fn stop_watching(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(stream) = self.streams.iter().find(|stream| stream.id == id) {
+            let selected = self.stream_selection.participant() == Some(&stream.participant);
+            self.stream_selection.stop(stream);
+            if selected {
+                self.sync_stream_selection(cx);
+            }
+            self.drop_screen_image(id, cx);
+        } else if let Some(camera) = self.cameras.iter().find(|camera| camera.id == id) {
+            self.camera_focus.stop(camera);
+            self.sync_camera_focus();
+            self.clear_camera_image(id, cx);
+        } else {
+            return;
+        }
+        if !self.gallery && self.fullscreen {
+            self.exit_fullscreen(window, cx);
+        }
+        self.refresh_watch_plan(cx);
+        cx.notify();
+    }
+
+    fn stop_watching_button(&self, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = id.to_owned();
+        button_with_icon(
+            SharedString::from(format!("stop-watching-{id}")),
+            "Parar de assistir",
+            "icons/close.svg",
+            false,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.stop_watching(&id, window, cx);
+        }))
     }
 
     fn sync_stream_selection(&mut self, cx: &mut Context<Self>) {
@@ -1166,6 +1215,8 @@ impl Telinha {
                 self.close_source_picker(cx);
             } else if self.connection == Connection::Connecting {
                 self.leave(window, cx);
+            } else if self.farewell_visible() {
+                self.farewell.dismiss();
             }
             cx.notify();
             return;
@@ -1468,6 +1519,53 @@ impl Telinha {
         } else {
             None
         }
+    }
+
+    fn farewell_visible(&self) -> bool {
+        self.farewell.pending
+            && self.connection != Connection::Connecting
+            && !self.fullscreen
+            && !self.picker
+            && !self.camera_picker
+            && !self.account_menu_open
+            && !self.participants_open
+            && !self.feedback_open
+            && self.guest_prompt.is_none()
+    }
+
+    fn farewell_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("farewell-notice")
+            .absolute()
+            .top(px(72.))
+            .when(self.connection == Connection::Home, |card| card.right_4())
+            .when(self.connection == Connection::Connected, |card| card.left_4())
+            .w(px(340.))
+            .p_4()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SUNK))
+            .shadow_lg()
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Valeu pela companhia!"))
+            .child(div().text_sm().line_height(px(20.)).text_color(rgb(MUTED))
+                .child("Com a volta das transmissões no Discord, vamos encerrar os servidores do Telinha. Esse sempre foi um projeto pessoal, feito nas horas vagas."))
+            .child(div().text_sm().line_height(px(20.)).child("Foi muito bom ter todos vocês por aqui :)"))
+            .child(div().text_sm().line_height(px(20.)).child("Se quiser falar comigo, meu Discord é @nvizble."))
+            .child(div().flex().justify_end().child(
+                button("dismiss-farewell", "Entendi", true).h(px(32.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.farewell.dismiss();
+                        cx.notify();
+                    })),
+            ))
+            .into_any_element()
     }
 
     fn update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1774,6 +1872,9 @@ impl Render for Telinha {
             && self.feedback.can_prompt_sharing(self.generation)
         {
             root = root.child(deferred(self.sharing_feedback_card(cx)).with_priority(1));
+        }
+        if self.farewell_visible() {
+            root = root.child(deferred(self.farewell_card(cx)).with_priority(1));
         }
         if let Some((notice, _)) = &self.notice {
             root = root.child(

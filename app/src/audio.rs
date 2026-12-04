@@ -3,18 +3,16 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use futures_util::StreamExt;
 use livekit::{track::RemoteAudioTrack, webrtc::audio_stream::native::NativeAudioStream};
 use parking_lot::Mutex;
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 #[cfg(target_os = "windows")]
 mod desktop;
 #[cfg(any(target_os = "windows", test))]
 mod mix;
+mod playback;
 #[cfg(any(target_os = "windows", test))]
 mod policy;
 #[cfg(target_os = "windows")]
@@ -49,6 +47,36 @@ pub fn applications(sources: &[crate::capture::Source]) -> Vec<Application> {
     }
 }
 
+/// Feed the SDK's 10 ms audio clock from irregular device arrivals. After a
+/// quiet device resumes, allow two more blocks to arrive before starting it.
+pub async fn feed_source(
+    source: &livekit::webrtc::audio_source::native::NativeAudioSource,
+    blocks: async_channel::Receiver<Vec<i16>>,
+) -> anyhow::Result<()> {
+    use livekit::webrtc::audio_frame::AudioFrame;
+    use std::{borrow::Cow, time::Duration};
+    use tokio::time::Instant;
+
+    let mut last = None;
+    while let Ok(data) = blocks.recv().await {
+        if last.is_none_or(|last: Instant| last.elapsed() >= Duration::from_millis(40))
+            && blocks.len() < 2
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        source
+            .capture_frame(&AudioFrame {
+                data: Cow::Owned(data),
+                sample_rate: 48000,
+                num_channels: 2,
+                samples_per_channel: 480,
+            })
+            .await?;
+        last = Some(Instant::now());
+    }
+    Ok(())
+}
+
 /// One bounded playback buffer per remote participant; never capture the mic.
 pub async fn play(
     track: RemoteAudioTrack,
@@ -56,7 +84,6 @@ pub async fn play(
     selected: Arc<Mutex<Option<String>>>,
     participant: String,
 ) -> anyhow::Result<()> {
-    let queue = Arc::new(Mutex::new(VecDeque::<i16>::new()));
     let stop = Arc::new(AtomicBool::new(false));
     struct Stop(Arc<AtomicBool>);
     impl Drop for Stop {
@@ -66,60 +93,45 @@ pub async fn play(
     }
     let _guard = Stop(stop.clone());
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let queue_for_output = queue.clone();
     std::thread::Builder::new()
         .name("telinha-playback".into())
         .spawn(move || {
-            let start = || -> anyhow::Result<(cpal::Stream, cpal::StreamConfig)> {
+            let start = || -> anyhow::Result<_> {
                 let device = cpal::default_host()
                     .default_output_device()
                     .context("Nenhuma saída de áudio encontrada.")?;
                 let supported = device.default_output_config()?;
                 let format = supported.sample_format();
                 let config: cpal::StreamConfig = supported.into();
+                let (input, output) = playback::buffer(config.sample_rate.0, config.channels);
                 fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
                     device: &cpal::Device,
                     config: &cpal::StreamConfig,
-                    queue: Arc<Mutex<VecDeque<i16>>>,
+                    mut output: playback::Output,
                     volume: Arc<AtomicU32>,
                 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
                     device.build_output_stream(
                         config,
                         move |out: &mut [T], _| {
                             let gain = f32::from_bits(volume.load(Ordering::Relaxed));
-                            // The audio callback must not wait for a producer holding the lock.
-                            if let Some(mut queue) = queue.try_lock() {
-                                for sample in out {
-                                    *sample = T::from_sample(
-                                        queue.pop_front().unwrap_or(0) as f32 / 32768.0 * gain,
-                                    );
-                                }
-                            } else {
-                                out.fill(T::from_sample(0.0));
-                            }
+                            output.render(out, gain, T::from_sample);
                         },
                         |error| tracing::warn!("Saída de áudio interrompida: {error}"),
                         None,
                     )
                 }
                 let stream = match format {
-                    cpal::SampleFormat::F32 => {
-                        stream::<f32>(&device, &config, queue_for_output, volume)?
-                    }
-                    cpal::SampleFormat::I16 => {
-                        stream::<i16>(&device, &config, queue_for_output, volume)?
-                    }
-                    cpal::SampleFormat::U16 => {
-                        stream::<u16>(&device, &config, queue_for_output, volume)?
-                    }
+                    cpal::SampleFormat::F32 => stream::<f32>(&device, &config, output, volume)?,
+                    cpal::SampleFormat::I16 => stream::<i16>(&device, &config, output, volume)?,
+                    cpal::SampleFormat::U16 => stream::<u16>(&device, &config, output, volume)?,
                     _ => anyhow::bail!("Formato da saída de áudio não suportado."),
                 };
                 stream.play()?;
-                Ok((stream, config))
+                Ok((stream, config, input))
             };
             match start() {
-                Ok((stream, config)) => {
-                    let _ = tx.send(Ok((config.sample_rate.0, config.channels)));
+                Ok((stream, config, input)) => {
+                    let _ = tx.send(Ok((config.sample_rate.0, config.channels, input)));
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
@@ -130,20 +142,14 @@ pub async fn play(
                 }
             }
         })?;
-    let (rate, channels) = rx.await?.map_err(anyhow::Error::msg)?;
+    let (rate, channels, mut input) = rx.await?.map_err(anyhow::Error::msg)?;
     let mut audio = NativeAudioStream::new(track.rtc_track(), rate as i32, channels as i32);
-    let capacity = rate as usize * channels as usize / 5; // 200 ms maximum latency.
     while let Some(frame) = audio.next().await {
-        let mut queue = queue.lock();
         if selected.lock().as_deref() != Some(&participant) {
-            queue.clear();
+            input.discard_queued();
             continue;
         }
-        queue.extend(frame.data.iter().copied());
-        let overflow = queue.len().saturating_sub(capacity);
-        if overflow > 0 {
-            queue.drain(..overflow);
-        }
+        input.push(&frame.data);
     }
     Ok(())
 }
@@ -151,17 +157,101 @@ pub async fn play(
 #[cfg(target_os = "windows")]
 pub mod windows {
     use super::*;
-    use livekit::webrtc::{
-        audio_frame::AudioFrame,
-        audio_source::{AudioSourceOptions, native::NativeAudioSource},
-    };
-    use std::{borrow::Cow, time::Duration};
+    use livekit::webrtc::audio_source::{AudioSourceOptions, native::NativeAudioSource};
+    use std::time::Duration;
     use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
-    struct Com;
+    pub(super) struct Com;
+    impl Com {
+        pub(super) fn init() -> anyhow::Result<Self> {
+            wasapi::initialize_mta().ok()?;
+            Ok(Self)
+        }
+    }
     impl Drop for Com {
         fn drop(&mut self) {
             wasapi::deinitialize();
+        }
+    }
+
+    /// All WASAPI interfaces stay on the MTA worker that opened them.
+    pub(super) fn capture_process(
+        pid: u32,
+        active: impl Fn() -> bool,
+        check_alive: impl Fn() -> anyhow::Result<()>,
+        started: impl FnOnce(),
+        mut packet: impl FnMut(&[u8]),
+    ) -> anyhow::Result<()> {
+        if !active() {
+            return Ok(());
+        }
+        check_alive()?;
+        let mut client = AudioClient::new_application_loopback_client(pid, true)?;
+        client.initialize_client(
+            &WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None),
+            Direction::Capture,
+            StreamMode::EventsShared {
+                autoconvert: true,
+                buffer_duration_hns: 0,
+            },
+            None,
+        )?;
+        let event = client.set_get_eventhandle()?;
+        let capture = client.get_audiocaptureclient()?;
+        // Activation can finish after a source switch or a timeout.
+        if !active() {
+            return Ok(());
+        }
+        check_alive()?;
+        client.start_stream()?;
+        let result = (|| -> anyhow::Result<()> {
+            check_alive()?;
+            started();
+            let mut bytes = Vec::new();
+            while active() {
+                check_alive()?;
+                let frames = capture.get_next_packet_size()?.unwrap_or(0);
+                if frames == 0 {
+                    let _ = event.wait_for_event(20);
+                    continue;
+                }
+                bytes.resize(frames as usize * 8, 0); // stereo float32
+                let (read, _) = capture.read_from_device(&mut bytes)?;
+                if read > 0 && active() {
+                    packet(&bytes[..read as usize * 8]);
+                }
+                // One wake-up can cover several packets. Drain them before waiting.
+            }
+            Ok(())
+        })();
+        let stopped = client.stop_stream();
+        result?;
+        stopped?;
+        Ok(())
+    }
+
+    pub(super) struct Delivery {
+        sender: async_channel::Sender<Vec<i16>>,
+        dropped: u64,
+    }
+
+    impl Delivery {
+        pub(super) fn is_closed(&self) -> bool {
+            self.sender.is_closed()
+        }
+
+        pub(super) fn send(&mut self, block: Vec<i16>) {
+            // Retain current audio on a long encoder stall. Short scheduling
+            // delays fit in the bounded 120 ms queue.
+            if let Ok(Some(_)) = self.sender.force_send(block) {
+                self.dropped += 1;
+                if self.dropped.is_power_of_two() {
+                    tracing::warn!(
+                        dropped_blocks = self.dropped,
+                        "Fila de envio de áudio cheia"
+                    );
+                }
+            }
         }
     }
 
@@ -186,7 +276,7 @@ pub mod windows {
             let worker_stop = stop.clone();
             let delivery_stop = stop.clone();
             let delivery_faults = faults.clone();
-            let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(5);
+            let (pcm_tx, pcm_rx) = async_channel::bounded(12);
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let source = NativeAudioSource::new(
                 AudioSourceOptions {
@@ -203,79 +293,32 @@ pub mod windows {
                 .spawn(move || {
                     let mut ready_tx = Some(ready_tx);
                     let result = (|| -> anyhow::Result<()> {
-                        wasapi::initialize_mta().ok()?;
-                        let _com = Com;
+                        let _com = Com::init()?;
+                        let mut delivery = Delivery {
+                            sender: pcm_tx,
+                            dropped: 0,
+                        };
                         let application = match selection {
                             Source::Desktop => {
-                                return desktop::run(&worker_stop, &pcm_tx, &mut ready_tx);
+                                return desktop::run(&worker_stop, &mut delivery, &mut ready_tx);
                             }
                             Source::Application(application) => application,
                         };
                         // Open and keep the original process on this worker. Never resolve a
                         // stale window into a different application's PID or use system loopback.
                         let target = target::Target::open(&application)?;
-                        if worker_stop.load(Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        let mut client = AudioClient::new_application_loopback_client(
+                        let mut blocks = mix::PcmBlocks::default();
+                        capture_process(
                             target.process_id(),
-                            true,
-                        )?;
-                        let format = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
-                        client.initialize_client(
-                            &format,
-                            Direction::Capture,
-                            StreamMode::EventsShared {
-                                autoconvert: true,
-                                buffer_duration_hns: 0,
+                            || !worker_stop.load(Ordering::Relaxed),
+                            || target.check_alive(),
+                            || {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
                             },
-                            None,
-                        )?;
-                        let event = client.set_get_eventhandle()?;
-                        let capture = client.get_audiocaptureclient()?;
-                        let mut queue = VecDeque::new();
-                        // Activation can finish after the async start timed out or was canceled.
-                        // In that case do not start capturing, even briefly.
-                        if worker_stop.load(Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        target.check_alive()?;
-                        client.start_stream()?;
-                        let result = (|| -> anyhow::Result<()> {
-                            target.check_alive()?;
-                            if let Some(tx) = ready_tx.take() {
-                                let _ = tx.send(Ok(()));
-                            }
-                            while !worker_stop.load(Ordering::Relaxed) && !pcm_tx.is_closed() {
-                                // A minimized or quiet window is still a live application. Only
-                                // the retained process handle decides when its audio must end.
-                                target.check_alive()?;
-                                if capture.get_next_packet_size()?.unwrap_or(0) > 0 {
-                                    capture.read_from_device_to_deque(&mut queue)?;
-                                }
-                                // 10 ms, stereo float32 -> signed PCM16.
-                                while queue.len() >= 480 * 2 * 4 {
-                                    let bytes: Vec<u8> = queue.drain(..480 * 2 * 4).collect();
-                                    let pcm = bytes
-                                        .chunks_exact(4)
-                                        .map(|b| {
-                                            (f32::from_le_bytes(b.try_into().unwrap())
-                                                .clamp(-1.0, 1.0)
-                                                * i16::MAX as f32)
-                                                as i16
-                                        })
-                                        .collect();
-                                    let _ = pcm_tx.try_send(pcm); // Drop rather than build audio latency.
-                                }
-                                let _ = event.wait_for_event(20);
-                            }
-                            Ok(())
-                        })();
-                        // Stop WASAPI on both normal shutdown and a process-lifetime failure.
-                        let stopped = client.stop_stream();
-                        result?;
-                        stopped?;
-                        Ok(())
+                            |packet| blocks.push(packet, |block| delivery.send(block)),
+                        )
                     })();
                     if let Err(error) = result {
                         if worker_stop.load(Ordering::Relaxed) {
@@ -291,21 +334,12 @@ pub mod windows {
                 })?;
             let audio_source = source.clone();
             let task = tokio::spawn(async move {
-                while let Some(data) = pcm_rx.recv().await {
-                    let frame = AudioFrame {
-                        data: Cow::Owned(data),
-                        sample_rate: 48000,
-                        num_channels: 2,
-                        samples_per_channel: 480,
-                    };
-                    if let Err(error) = audio_source.capture_frame(&frame).await {
-                        if !delivery_stop.swap(true, Ordering::Relaxed) {
-                            let _ = delivery_faults.send(format!(
-                                "O envio de áudio foi interrompido. Escolha o aplicativo novamente: {error}"
-                            ));
-                        }
-                        break;
-                    }
+                if let Err(error) = feed_source(&audio_source, pcm_rx).await
+                    && !delivery_stop.swap(true, Ordering::Relaxed)
+                {
+                    let _ = delivery_faults.send(format!(
+                        "O envio de áudio foi interrompido. Escolha o aplicativo novamente: {error}"
+                    ));
                 }
             });
             let capture = Self { source, stop, task };

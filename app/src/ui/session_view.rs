@@ -78,10 +78,7 @@ impl Telinha {
     pub(super) fn stage(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let camera_count = self.camera_count();
         let camera_focused = self.camera_focus.participant().is_some();
-        let camera_gallery = camera_count > 0
-            && self.streams.is_empty()
-            && self.publishing.is_none()
-            && !camera_focused;
+        let camera_gallery = self.cameras_only();
         let mut well = div()
             .flex_1()
             .min_w_0()
@@ -93,7 +90,7 @@ impl Telinha {
             .justify_center()
             .overflow_hidden()
             .when(!self.fullscreen, |well| well.rounded(px(10.)));
-        if self.gallery {
+        if self.gallery || camera_gallery {
             well = well.child(self.gallery_view(window, cx));
         } else if camera_focused {
             if let Some(image) = self
@@ -303,24 +300,12 @@ impl Telinha {
                 "Preparando sua prévia",
                 "Vídeo local, sem reprodução de áudio.",
             ));
-        } else if camera_gallery {
-            let columns = if camera_count == 1 { 1 } else { 2 };
-            let rows = camera_count.div_ceil(columns);
-            let available = f32::from(window.viewport_size().height) - 190.;
-            let height = (available / rows as f32 - 12.).clamp(140., 480.);
-            well = well.child(
-                div()
-                    .id("camera-gallery")
-                    .size_full()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .grid()
-                    .grid_cols(columns as u16)
-                    .gap_3()
-                    .children(self.camera_tiles(height, cx)),
-            );
+        } else if self.stream_selection.stopped() && !self.streams.is_empty() {
+            well = well.child(empty_state(
+                "icons/monitor.svg",
+                "Escolha uma transmissão",
+                "Você continua na sessão. Clique em uma tela para voltar a assistir.",
+            ));
         } else if !self.streams.is_empty() {
             let waiting = self.stream_selection.track().is_none() && !self.reconnecting;
             well = well.child(empty_state(
@@ -461,6 +446,28 @@ impl Telinha {
             }
             well = well.child(empty);
         }
+        if !self.gallery
+            && !camera_gallery
+            && !self.local_preview
+            && (!self.fullscreen || self.controls_visible)
+        {
+            let remote = if camera_focused {
+                self.camera_focus
+                    .track()
+                    .filter(|id| self.cameras.iter().any(|c| &c.id == id))
+            } else {
+                self.stream_selection.track()
+            };
+            if let Some(id) = remote {
+                well = well.child(
+                    div()
+                        .absolute()
+                        .top_3()
+                        .right_3()
+                        .child(self.stop_watching_button(id, cx)),
+                );
+            }
+        }
         let mut stage = div()
             .flex_1()
             .min_h_0()
@@ -471,7 +478,11 @@ impl Telinha {
             .child(well);
         if !self.gallery
             && !self.fullscreen
-            && ((!self.streams.is_empty() && camera_focused || self.streams.len() > 1)
+            && ((!self.streams.is_empty()
+                && (camera_focused
+                    || self.stream_selection.track().is_none()
+                    || self.local_preview)
+                || self.streams.len() > 1)
                 || (camera_count > 0 && !camera_gallery))
         {
             let mut list = div()

@@ -64,7 +64,7 @@ impl Telinha {
     }
 
     pub(super) fn clear_camera_focus(&mut self) {
-        self.camera_focus.choose(None);
+        self.camera_focus.clear_focus();
         self.camera_focus_title.clear();
         self.sync_camera_focus();
     }
@@ -131,6 +131,10 @@ impl Telinha {
             self.camera_focus.recover(&self.cameras, id);
             self.sync_camera_focus();
         }
+        self.clear_camera_image(id, cx);
+    }
+
+    pub(super) fn clear_camera_image(&mut self, id: &str, cx: &mut Context<Self>) {
         self.backend.media.cameras.lock().remove(id);
         if let Some(image) = self.camera_images.remove(id) {
             cx.drop_image(image, None);
@@ -164,7 +168,7 @@ impl Telinha {
         self.cameras.len() + usize::from(self.camera_publishing.is_some())
     }
 
-    fn camera_tile(
+    pub(super) fn camera_tile(
         &self,
         id: &str,
         name: &str,
@@ -175,6 +179,7 @@ impl Telinha {
     ) -> AnyElement {
         let selected = id.to_owned();
         let fullscreen_id = id.to_owned();
+        let watching = !own && self.backend.media.watching.borrow().contains(id);
         div()
             .id(SharedString::from(format!("camera-{id}")))
             .cursor_pointer()
@@ -209,6 +214,15 @@ impl Telinha {
                     tile.child(self.avatar(avatar, name, 48.))
                 }
             })
+            .when(watching, |tile| {
+                tile.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .child(self.stop_watching_button(id, cx)),
+                )
+            })
             .child(
                 div()
                     .absolute()
@@ -237,15 +251,22 @@ impl Telinha {
                     )
                     .child(div().flex_1())
                     .child(
-                        button_with_icon("camera-fullscreen", "", "icons/fullscreen.svg", false)
-                            .w(px(30.))
-                            .h(px(28.))
-                            .px_0()
-                            .bg(gpui::rgba(0x17181ACC))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        button_with_icon(
+                            SharedString::from(format!("camera-fullscreen-{id}")),
+                            "",
+                            "icons/fullscreen.svg",
+                            false,
+                        )
+                        .w(px(30.))
+                        .h(px(28.))
+                        .px_0()
+                        .bg(gpui::rgba(0x17181ACC))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.fullscreen_camera(&fullscreen_id, window, cx);
-                            })),
+                            },
+                        )),
                     ),
             )
             .into_any_element()

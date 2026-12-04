@@ -10,7 +10,7 @@ use livekit::{
         video_source::native::NativeVideoSource, video_stream::native::NativeVideoStream,
     },
 };
-use std::{borrow::Cow, time::Duration};
+use std::time::Duration;
 use telinha_shared::RoomCode;
 mod encryption;
 mod multi_video;
@@ -155,9 +155,12 @@ async fn check() -> anyhow::Result<()> {
             },
         )
         .await?;
+    let (audio_tx, audio_rx) = async_channel::bounded(12);
+    let send_audio = tokio::spawn(async move { crate::audio::feed_source(&audio, audio_rx).await });
     let feed = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         let mut n = 0;
+        let mut pending = Vec::with_capacity(3);
         loop {
             tick.tick().await;
             if n % 3 == 0 {
@@ -175,14 +178,15 @@ async fn check() -> anyhow::Result<()> {
                     [x, x]
                 })
                 .collect::<Vec<_>>();
-            let _ = audio
-                .capture_frame(&AudioFrame {
-                    data: Cow::Owned(data),
-                    sample_rate: 48000,
-                    num_channels: 2,
-                    samples_per_channel: 480,
-                })
-                .await;
+            // Emulate a device delivering three ordered packets in one wake-up.
+            pending.push(data);
+            if pending.len() == 3 {
+                for block in pending.drain(..) {
+                    if audio_tx.send(block).await.is_err() {
+                        return;
+                    }
+                }
+            }
             n += 1;
         }
     });
@@ -202,11 +206,7 @@ async fn check() -> anyhow::Result<()> {
                                     if bgra[2]>180 && bgra[0]<80 && bgra[1]<80 {return "video";}
                                 } "ended"
                             });}
-                            RemoteTrack::Audio(track)=>{checks.spawn(async move {
-                                let mut stream=NativeAudioStream::new(track.rtc_track(),48000,2);
-                                while let Some(frame)=stream.next().await {if frame.data.iter().any(|x|x.unsigned_abs()>500){return "audio";}}
-                                "ended"
-                            });}
+                            RemoteTrack::Audio(track)=>{checks.spawn(check_continuous_audio(track));}
                         }
                     },
                     Some(result)=checks.join_next(),if !checks.is_empty()=>match result? {"video"=>video_ok=true,"audio"=>audio_ok=true,_=>{}},
@@ -215,12 +215,14 @@ async fn check() -> anyhow::Result<()> {
             }
         }).await;
     feed.abort();
+    let _ = feed.await;
+    send_audio.await??;
     let _ = publisher.close().await;
     let _ = subscriber.close().await;
     key_workers.abort_all();
     result.context("Vídeo/áudio não chegaram pelo SFU em 25 segundos.")??;
     println!(
-        "PASS: dois clientes com E2EE, troca automática de chaves, vídeo decodificado com cor correta e áudio PCM recebido pelo LiveKit."
+        "PASS: dois clientes com E2EE, vídeo decodificado com cor correta e um segundo de áudio contínuo recebido pelo LiveKit."
     );
     multi_video::check(&server, options).await?;
     encryption::check(&server).await?;
@@ -251,4 +253,22 @@ async fn check() -> anyhow::Result<()> {
     .await??;
     println!("PASS: backend do app conecta e encerra a sessão sem bloquear a UI.");
     Ok(())
+}
+
+async fn check_continuous_audio(track: RemoteAudioTrack) -> &'static str {
+    let mut stream = NativeAudioStream::new(track.rtc_track(), 48000, 2);
+    let mut consecutive = 0;
+    while let Some(frame) = stream.next().await {
+        // A 440 Hz tone has several crests in every 10 ms block. Ignore the
+        // initial handshake, but a single audible packet cannot pass this test.
+        if frame.data.iter().any(|sample| sample.unsigned_abs() > 500) {
+            consecutive += frame.samples_per_channel;
+            if consecutive >= 48000 {
+                return "audio";
+            }
+        } else {
+            consecutive = 0;
+        }
+    }
+    "ended"
 }

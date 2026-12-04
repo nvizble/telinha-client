@@ -1,11 +1,51 @@
 //! Keep the viewer's chosen publisher across temporary subscription changes.
 use crate::session::{RemoteStream, VideoKind};
+use std::collections::HashSet;
+
+pub const GALLERY_PAGE_SIZE: usize = 4;
+
+pub fn page_range(page: usize, count: usize) -> std::ops::Range<usize> {
+    let start = page.min(count.saturating_sub(1) / GALLERY_PAGE_SIZE) * GALLERY_PAGE_SIZE;
+    start..count.min(start + GALLERY_PAGE_SIZE)
+}
+
+/// The first video is the spotlight. Never start additional remote decoders
+/// just because someone else publishes a track.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct WatchPlan {
+    pub videos: Vec<String>,
+    pub audio_owner: Option<String>,
+}
+
+impl WatchPlan {
+    pub fn new<'a>(videos: impl IntoIterator<Item = &'a str>, audio_owner: Option<String>) -> Self {
+        let mut plan = Self {
+            audio_owner,
+            ..Self::default()
+        };
+        for id in videos {
+            if !plan.contains(id) {
+                plan.videos.push(id.to_owned());
+                if plan.videos.len() == GALLERY_PAGE_SIZE {
+                    break;
+                }
+            }
+        }
+        plan
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.videos.iter().any(|video| video == id)
+    }
+}
 
 #[derive(Default)]
 pub struct Selection {
     participant: Option<String>,
     track: Option<String>,
     kind: Option<VideoKind>,
+    stopped: bool,
+    dismissed: HashSet<String>,
 }
 
 impl Selection {
@@ -18,13 +58,46 @@ impl Selection {
     }
 
     pub fn choose(&mut self, stream: Option<&RemoteStream>) {
+        self.stopped = false;
+        if let Some(stream) = stream {
+            self.dismissed.remove(&stream.participant);
+        } else {
+            self.dismissed.clear();
+        }
         self.participant = stream.map(|s| s.participant.clone());
         self.track = stream.map(|s| s.id.clone());
         self.kind = stream.map(|s| s.kind);
     }
 
+    pub fn stop(&mut self, stream: &RemoteStream) {
+        self.dismissed.insert(stream.participant.clone());
+        if self.participant.as_deref() == Some(&stream.participant) {
+            self.track = None;
+            self.participant = None;
+            self.kind = None;
+            self.stopped = true;
+        }
+    }
+
+    pub fn dismissed(&self, stream: &RemoteStream) -> bool {
+        self.dismissed.contains(&stream.participant)
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub fn clear_focus(&mut self) {
+        self.participant = None;
+        self.track = None;
+        self.kind = None;
+        self.stopped = false;
+    }
+
     pub fn added(&mut self, stream: &RemoteStream) -> bool {
-        if stream.kind != self.kind.unwrap_or(VideoKind::Screen)
+        if self.stopped
+            || self.dismissed(stream)
+            || stream.kind != self.kind.unwrap_or(VideoKind::Screen)
             || self.track.as_ref().is_some_and(|track| track != &stream.id)
             || self
                 .participant
@@ -84,6 +157,64 @@ mod tests {
             avatar_url: None,
             kind: VideoKind::Screen,
         }
+    }
+
+    #[test]
+    fn stop_survives_republication_and_other_publishers_until_explicit_play() {
+        let mut choice = Selection::default();
+        let alice = screen("a", "alice");
+        choice.added(&alice);
+        choice.stop(&alice);
+        assert!(choice.stopped());
+        assert!(!choice.added(&screen("b", "bob")));
+        let replacement = screen("a2", "alice");
+        assert!(choice.dismissed(&replacement));
+        assert!(!choice.added(&replacement));
+        choice.choose(Some(&screen("b", "bob")));
+        choice.stop(&replacement);
+        assert_eq!(choice.track(), Some("b"));
+        choice.choose(Some(&replacement));
+        assert!(!choice.dismissed(&replacement));
+        choice.stop(&replacement);
+        choice.choose(None);
+        assert!(choice.added(&alice));
+    }
+
+    #[test]
+    fn changing_the_spotlight_preserves_a_closed_camera_until_reopened_or_leaving() {
+        let mut focus = Selection::default();
+        let mut camera = screen("cam", "alice");
+        camera.kind = VideoKind::Camera;
+        focus.choose(Some(&camera));
+        focus.stop(&camera);
+        focus.clear_focus();
+        camera.id = "new-cam".into();
+        assert!(focus.dismissed(&camera));
+        focus.choose(Some(&camera));
+        assert!(!focus.dismissed(&camera));
+        focus.stop(&camera);
+        focus.choose(None);
+        assert!(!focus.dismissed(&camera));
+    }
+
+    #[test]
+    fn gallery_subscribes_only_to_the_current_page_and_clamps_when_publishers_leave() {
+        let ids: Vec<_> = (0..19).map(|n| n.to_string()).collect();
+        let mut visited = Vec::new();
+        for page in 0..ids.len().div_ceil(GALLERY_PAGE_SIZE) {
+            let visible = &ids[page_range(page, ids.len())];
+            let plan = WatchPlan::new(visible.iter().map(String::as_str), None);
+            assert_eq!(&plan.videos, visible);
+            assert!(plan.videos.len() <= 4);
+            visited.extend(plan.videos);
+        }
+        assert_eq!(visited, ids);
+        assert_eq!(page_range(12, 5), 4..5);
+        assert_eq!(page_range(12, 0), 0..0);
+        assert_eq!(
+            WatchPlan::new(["focus", "focus", "a", "b", "c", "d"], None).videos,
+            ["focus", "a", "b", "c"]
+        );
     }
 
     #[test]

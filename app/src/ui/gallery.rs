@@ -1,11 +1,121 @@
 use super::*;
+use crate::stream_selection::{GALLERY_PAGE_SIZE, WatchPlan, page_range};
+
+enum Tile<'a> {
+    Screen(&'a RemoteStream),
+    OwnScreen,
+    Camera(&'a RemoteStream),
+    OwnCamera(&'a str),
+}
 
 impl Telinha {
+    fn tile_count(&self) -> usize {
+        self.streams.len() + self.camera_count() + usize::from(self.publishing.is_some())
+    }
+
+    fn visible_tiles(&self) -> impl Iterator<Item = Tile<'_>> {
+        let range = page_range(self.gallery_page, self.tile_count());
+        self.streams
+            .iter()
+            .map(Tile::Screen)
+            .chain(self.publishing.as_ref().map(|_| Tile::OwnScreen))
+            .chain(self.cameras.iter().map(Tile::Camera))
+            .chain(
+                self.camera_publishing
+                    .as_ref()
+                    .map(|(id, _)| Tile::OwnCamera(id)),
+            )
+            .skip(range.start)
+            .take(range.len())
+    }
+
+    pub(super) fn cameras_only(&self) -> bool {
+        self.camera_count() > 0
+            && self.streams.is_empty()
+            && self.publishing.is_none()
+            && self.camera_focus.participant().is_none()
+    }
+
+    pub(super) fn own_screen_visible(&self) -> bool {
+        self.publishing.is_some()
+            && page_range(self.gallery_page, self.tile_count()).contains(&self.streams.len())
+    }
+
+    pub(super) fn refresh_watch_plan(&mut self, cx: &mut Context<Self>) {
+        self.gallery_page =
+            page_range(self.gallery_page, self.tile_count()).start / GALLERY_PAGE_SIZE;
+        let screen = self
+            .stream_selection
+            .track()
+            .filter(|_| !self.local_preview);
+        let audio = screen
+            .and(self.stream_selection.participant())
+            .map(str::to_owned);
+        let mut plan = if self.gallery || self.cameras_only() {
+            let ids = self.visible_tiles().filter_map(|tile| match tile {
+                Tile::Screen(s) if !self.stream_selection.dismissed(s) => Some(s.id.as_str()),
+                Tile::Camera(c) if !self.camera_focus.dismissed(c) => Some(c.id.as_str()),
+                _ => None,
+            });
+            let mut plan = WatchPlan::new(ids, None);
+            if screen.is_some_and(|id| plan.contains(id)) {
+                plan.audio_owner = audio;
+            }
+            plan
+        } else {
+            let focus = if self.camera_focus.participant().is_some() {
+                self.camera_focus
+                    .track()
+                    .filter(|id| self.cameras.iter().any(|c| &c.id == id))
+            } else {
+                screen
+            };
+            let sidebar = self
+                .cameras
+                .iter()
+                .filter(|c| !self.fullscreen && !self.camera_focus.dismissed(c));
+            WatchPlan::new(
+                focus.into_iter().chain(sidebar.map(|c| c.id.as_str())),
+                audio,
+            )
+        };
+        if self.connection != Connection::Connected {
+            plan = WatchPlan::default();
+        }
+        if *self.backend.media.watching.borrow() != plan {
+            *self.backend.media.selected_participant.lock() = plan.audio_owner.clone();
+            self.screen_images.retain(|id, image| {
+                if plan.contains(id) {
+                    true
+                } else {
+                    cx.drop_image(image.clone(), None);
+                    false
+                }
+            });
+            self.camera_images.retain(|id, image| {
+                if plan.contains(id)
+                    || self
+                        .camera_publishing
+                        .as_ref()
+                        .is_some_and(|(own, _)| own == id)
+                {
+                    true
+                } else {
+                    cx.drop_image(image.clone(), None);
+                    false
+                }
+            });
+            self.backend.media.watching.send_replace(plan);
+        }
+        self.sync_preview_enabled();
+    }
+
     pub(super) fn sync_preview_enabled(&self) {
-        self.backend
-            .media
-            .preview
-            .set_enabled(self.publishing.is_some() && (self.local_preview || self.gallery));
+        let enabled = self.publishing.is_some()
+            && (self.local_preview || self.gallery && self.own_screen_visible());
+        if self.backend.media.preview.enabled() != enabled {
+            self.backend.media.preview.set_enabled(enabled);
+        }
     }
 
     pub(super) fn drop_screen_image(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -43,6 +153,7 @@ impl Telinha {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = stream.map(|s| s.id.clone());
+        let dismissed = stream.is_some_and(|s| self.stream_selection.dismissed(s));
         let active = id
             .as_deref()
             .is_some_and(|id| self.backend.media.selected_track.lock().as_deref() == Some(id));
@@ -97,9 +208,20 @@ impl Telinha {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("icons/monitor.svg", 28., MUTED)),
+                    .gap_2()
+                    .child(icon("icons/monitor.svg", 28., MUTED))
+                    .when(dismissed, |tile| tile.child("Assistir")),
             )
         };
+        if let Some(id) = id.as_deref().filter(|_| !dismissed) {
+            tile = tile.child(
+                div()
+                    .absolute()
+                    .top_2()
+                    .right_2()
+                    .child(self.stop_watching_button(id, cx)),
+            );
+        }
         tile.child(
             div()
                 .absolute()
@@ -157,8 +279,8 @@ impl Telinha {
     }
 
     pub(super) fn gallery_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let count =
-            self.streams.len() + self.camera_count() + usize::from(self.publishing.is_some());
+        let total = self.tile_count();
+        let count = page_range(self.gallery_page, total).len();
         if count == 0 {
             return session_view::empty_state(
                 "icons/gallery.svg",
@@ -167,21 +289,16 @@ impl Telinha {
             )
             .into_any_element();
         }
-        let width = f32::from(window.viewport_size().width);
-        let columns = if count == 1 {
-            1
-        } else if count > 4 && width >= 1000. {
-            3
-        } else {
-            2
-        };
+        let columns = if count == 1 { 1 } else { 2 };
         let rows = count.div_ceil(columns);
-        let available =
-            f32::from(window.viewport_size().height) - if self.fullscreen { 90. } else { 160. };
+        let available = f32::from(window.viewport_size().height)
+            - if self.fullscreen { 90. } else { 160. }
+            - if total > GALLERY_PAGE_SIZE { 44. } else { 0. };
         let height = (available / rows as f32 - 12.).clamp(140., 540.);
         let mut grid = div()
             .id("video-gallery")
-            .size_full()
+            .flex_1()
+            .w_full()
             .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
@@ -189,13 +306,58 @@ impl Telinha {
             .grid()
             .grid_cols(columns as u16)
             .gap_3();
-        for stream in &self.streams {
-            grid = grid.child(self.gallery_screen_tile(Some(stream), height, cx));
+        for tile in self.visible_tiles() {
+            grid = grid.child(match tile {
+                Tile::Screen(s) => self.gallery_screen_tile(Some(s), height, cx),
+                Tile::OwnScreen => self.gallery_screen_tile(None, height, cx),
+                Tile::Camera(c) => {
+                    self.camera_tile(&c.id, &c.title, c.avatar_url.as_deref(), false, height, cx)
+                }
+                Tile::OwnCamera(id) => self.camera_tile(
+                    id,
+                    "Você",
+                    self.account.as_ref().map(|a| a.avatar_url.as_str()),
+                    true,
+                    height,
+                    cx,
+                ),
+            });
         }
-        if self.publishing.is_some() {
-            grid = grid.child(self.gallery_screen_tile(None, height, cx));
-        }
-        grid.children(self.camera_tiles(height, cx))
+        let pages = total.div_ceil(GALLERY_PAGE_SIZE);
+        let page = self.gallery_page.min(pages - 1);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(grid)
+            .when(pages > 1, |view| {
+                view.child(
+                    div()
+                        .h(px(40.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .when(page > 0, |row| {
+                            row.child(quiet_button("gallery-prev", "Anterior").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.gallery_page = page - 1;
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(format!("{} / {}", page + 1, pages))
+                        .when(page + 1 < pages, |row| {
+                            row.child(quiet_button("gallery-next", "Próxima").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.gallery_page = page + 1;
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                )
+            })
             .into_any_element()
     }
 }

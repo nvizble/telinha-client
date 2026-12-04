@@ -1,6 +1,7 @@
 use crate::{
     audio, camera,
     capture::{Capture, Source},
+    stream_selection::WatchPlan,
 };
 use anyhow::{Context, anyhow};
 use futures_util::StreamExt;
@@ -149,6 +150,7 @@ enum SessionCommand {
 
 #[derive(Clone, Default)]
 pub struct MediaState {
+    pub watching: watch::Sender<WatchPlan>,
     pub preview: crate::local_preview::State,
     pub latest: Arc<Mutex<Option<Pixels>>>,
     pub selected_track: Arc<Mutex<Option<String>>>,
@@ -208,6 +210,7 @@ impl Backend {
                                 code,
                                 guest_name,
                             } => {
+                                worker_media.watching.send_replace(WatchPlan::default());
                                 *worker_media.focused_camera.lock() = None;
                                 worker_media.gallery.store(false, Ordering::Relaxed);
                                 worker_media.screens.lock().clear();
@@ -238,6 +241,7 @@ impl Backend {
                                 ));
                             }
                             Command::Leave => {
+                                worker_media.watching.send_replace(WatchPlan::default());
                                 *worker_media.focused_camera.lock() = None;
                                 worker_media.gallery.store(false, Ordering::Relaxed);
                                 worker_media.screens.lock().clear();
@@ -520,9 +524,11 @@ async fn session(
         .await?;
         let encryption =
             crate::encryption::Session::new(&request.server, &mut credentials, identity)?;
+        let mut options = encryption.options();
+        options.auto_subscribe = false;
         let connection = tokio::time::timeout(
             Duration::from_secs(20),
-            Room::connect(&credentials.url, &credentials.token, encryption.options()),
+            Room::connect(&credentials.url, &credentials.token, options),
         )
         .await
         .context("A conexão demorou demais. Tente de novo.")?
@@ -612,6 +618,72 @@ struct Webcam {
     capture: camera::Capture,
 }
 
+fn announce(
+    publication: &RemoteTrackPublication,
+    participant: &RemoteParticipant,
+    events: &Events,
+) {
+    if publication.kind() != TrackKind::Video {
+        return;
+    }
+    let kind = if publication.source() == TrackSource::Camera {
+        VideoKind::Camera
+    } else {
+        VideoKind::Screen
+    };
+    let name = participant.name();
+    let title = if name.is_empty() {
+        publication.name()
+    } else if kind == VideoKind::Camera {
+        name
+    } else {
+        format!("{name} · {}", publication.name())
+    };
+    let avatar_url = serde_json::from_str::<telinha_shared::UserProfile>(&participant.metadata())
+        .ok()
+        .map(|user| user.avatar_url)
+        .filter(|url| crate::account::avatar_url_is_valid(url));
+    events.send(Event::StreamAdded(RemoteStream {
+        id: publication.sid().to_string(),
+        title,
+        participant: participant.identity().to_string(),
+        avatar_url,
+        kind,
+    }));
+}
+
+pub(crate) fn apply_subscriptions(room: &Room, plan: &WatchPlan) {
+    let mut start = Vec::new();
+    for peer in room.remote_participants().into_values() {
+        let publications = peer.track_publications();
+        let audio = if plan.audio_owner.as_deref() == Some(peer.identity().as_str()) {
+            publications
+                .values()
+                .filter(|p| p.source() == TrackSource::ScreenshareAudio)
+                .map(|p| p.sid())
+                .min()
+        } else {
+            None
+        };
+        for (sid, publication) in publications {
+            let wanted = match publication.kind() {
+                TrackKind::Video => plan.contains(sid.as_str()),
+                TrackKind::Audio => audio.as_ref() == Some(&sid),
+            };
+            if wanted != publication.is_desired() {
+                if wanted {
+                    start.push(publication);
+                } else {
+                    publication.set_subscribed(false);
+                }
+            }
+        }
+    }
+    for publication in start {
+        publication.set_subscribed(true);
+    }
+}
+
 async fn connected(
     room: &Room,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
@@ -621,6 +693,7 @@ async fn connected(
     volume: Arc<AtomicU32>,
 ) {
     let mut tasks = RemoteTasks(HashMap::new());
+    let mut watching = media.watching.subscribe();
     let mut sharing: Option<Sharing> = None;
     let mut share_request = 0u64;
     let mut preparing_screen = tokio::task::JoinSet::new();
@@ -635,6 +708,7 @@ async fn connected(
     let mut camera_tick = tokio::time::interval(Duration::from_millis(33));
     loop {
         tokio::select! {
+            Ok(()) = watching.changed() => apply_subscriptions(room, &watching.borrow_and_update()),
             command = commands.recv() => match command {
                 Some(SessionCommand::Stop) => {
                     share_request = share_request.wrapping_add(1);
@@ -784,7 +858,19 @@ async fn connected(
                 };
                 if let Some(sound) = sound { events.send(Event::StreamSound(sound)); }
                 match event {
+                    Some(RoomEvent::Connected { participants_with_tracks }) => {
+                        for (peer, publications) in participants_with_tracks {
+                            for publication in publications { announce(&publication, &peer, &events); }
+                        }
+                        apply_subscriptions(room, &watching.borrow());
+                    }
+                    Some(RoomEvent::TrackPublished { publication, participant }) => {
+                        announce(&publication, &participant, &events);
+                        apply_subscriptions(room, &watching.borrow());
+                        events.send(Event::Participants(people_in_room(room)));
+                    }
                     Some(RoomEvent::TrackSubscribed { track, publication, participant }) => {
+                        if !publication.is_desired() || !publication.is_subscribed() { continue; }
                         if publication.encryption_type() != livekit::e2ee::EncryptionType::Gcm {
                             events.send(Event::Error("Uma transmissão sem criptografia foi bloqueada. Todos precisam atualizar o Telinha.".into()));
                             break;
@@ -794,14 +880,12 @@ async fn connected(
                         match track {
                             RemoteTrack::Video(track) => {
                                 let kind = if publication.source() == TrackSource::Camera { VideoKind::Camera } else { VideoKind::Screen };
-                                let title = if participant.name().is_empty() { publication.name() } else if kind == VideoKind::Camera { participant.name() } else { format!("{} · {}", participant.name(), publication.name()) };
-                                let avatar_url = serde_json::from_str::<telinha_shared::UserProfile>(&participant.metadata()).ok().map(|user| user.avatar_url).filter(|url| crate::account::avatar_url_is_valid(url));
-                                events.send(Event::StreamAdded(RemoteStream { id: sid.clone(), title, participant: participant.identity().to_string(), avatar_url, kind }));
                                 let media = media.clone(); let stream_id = sid.clone();
                                 tasks.0.insert(sid, tokio::spawn(async move {
                                     let mut stream = NativeVideoStream::new(track.rtc_track());
                                     let mut last_preview = Instant::now() - Duration::from_secs(1);
                                     while let Some(frame) = stream.next().await {
+                                        if !media.watching.borrow().contains(&stream_id) { continue; }
                                         let focus = media.focused_camera.lock().clone();
                                         let gallery = media.gallery.load(Ordering::Relaxed);
                                         if kind == VideoKind::Screen && !gallery && (focus.is_some() || media.selected_track.lock().as_deref() != Some(&stream_id)) { continue; }
@@ -846,6 +930,7 @@ async fn connected(
                         }
                     }
                     Some(RoomEvent::TrackUnsubscribed { publication, .. }) => {
+                        if publication.is_subscribed() { continue; }
                         let sid = publication.sid().to_string();
                         if let Some(task) = tasks.0.remove(&sid) { task.abort(); }
                         media.cameras.lock().remove(&sid);
@@ -866,15 +951,24 @@ async fn connected(
                         if latest.as_ref().is_some_and(|frame| frame.track == sid) { latest.take(); }
                         drop(latest);
                         events.send(Event::StreamRemoved(sid));
+                        if publication.source() == TrackSource::ScreenshareAudio {
+                            apply_subscriptions(room, &watching.borrow());
+                        }
                         events.send(Event::Participants(people_in_room(room)));
                     }
                     Some(RoomEvent::ParticipantConnected(_)) | Some(RoomEvent::ParticipantDisconnected(_))
                     | Some(RoomEvent::ParticipantNameChanged { .. }) | Some(RoomEvent::ParticipantMetadataChanged { .. })
-                    | Some(RoomEvent::TrackPublished { .. }) | Some(RoomEvent::LocalTrackPublished { .. })
+                    | Some(RoomEvent::LocalTrackPublished { .. })
                     | Some(RoomEvent::LocalTrackUnpublished { .. }) | Some(RoomEvent::LocalTrackRepublished { .. })
                     | Some(RoomEvent::TrackMuted { .. }) | Some(RoomEvent::TrackUnmuted { .. }) => events.send(Event::Participants(people_in_room(room))),
                     Some(RoomEvent::Reconnecting) => events.send(Event::Reconnecting(true)),
                     Some(RoomEvent::Reconnected) => {
+                        for peer in room.remote_participants().into_values() {
+                            for publication in peer.track_publications().into_values() {
+                                announce(&publication, &peer, &events);
+                            }
+                        }
+                        apply_subscriptions(room, &watching.borrow());
                         events.send(Event::Participants(people_in_room(room)));
                         events.send(Event::Reconnecting(false));
                     },

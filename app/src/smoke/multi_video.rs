@@ -1,5 +1,6 @@
 //! Exercise the real receiving backend and source-specific teardown without cameras.
 use crate::session::{Backend, Command, Event, VideoKind, unpublish_kind};
+use crate::stream_selection::WatchPlan;
 use anyhow::{Context, ensure};
 use livekit::{
     options::{TrackPublishOptions, VideoCodec, VideoEncoding},
@@ -68,6 +69,10 @@ async fn publish(
 
 async fn frames(backend: &Backend, screen: &str, cameras: &[&str]) -> anyhow::Result<()> {
     *backend.media.selected_track.lock() = Some(screen.to_owned());
+    backend.media.watching.send_replace(WatchPlan::new(
+        std::iter::once(screen).chain(cameras.iter().copied()),
+        backend.media.selected_participant.lock().clone(),
+    ));
     backend.media.latest.lock().take();
     backend.media.cameras.lock().clear();
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -94,13 +99,82 @@ async fn frames(backend: &Backend, screen: &str, cameras: &[&str]) -> anyhow::Re
     Ok(())
 }
 
+async fn check_subscription_budget(
+    observer: &Room,
+    sender: &Room,
+    existing: &str,
+) -> anyhow::Result<()> {
+    use crate::session::apply_subscriptions;
+    let mut ids = vec![existing.to_owned()];
+    let mut sources = Vec::new();
+    for _ in 0..6 {
+        let (id, source, _) = publish(sender, TrackSource::Screenshare).await?;
+        ids.push(id);
+        sources.push(source);
+    }
+    let mut feed = tokio::task::JoinSet::new();
+    feed.spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            timer.tick().await;
+            for source in &sources {
+                let mut buffer = I420Buffer::new(320, 180);
+                let (y, u, v) = buffer.data_mut();
+                y.fill(100);
+                u.fill(90);
+                v.fill(120);
+                source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+            }
+        }
+    });
+    let publications = || {
+        observer
+            .remote_participants()
+            .into_values()
+            .flat_map(|p| p.track_publications().into_values())
+            .collect::<Vec<_>>()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while publications().len() != ids.len() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("O observador não descobriu as sete transmissões.")?;
+    for wanted in [&ids[..4], &ids[4..], &ids[2..3], &ids[..0], &ids[5..6]] {
+        let plan = WatchPlan::new(wanted.iter().map(String::as_str), None);
+        apply_subscriptions(observer, &plan);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !publications()
+                .iter()
+                .all(|p| p.is_subscribed() == plan.contains(p.sid().as_str()))
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "As inscrições reais não acompanharam a escolha de {} vídeos.",
+                wanted.len()
+            )
+        })?;
+    }
+    println!(
+        "PASS: sete transmissões disponíveis; faixas reais recebidas pelo observador: 4, 3, 1, 0 e 1 ao retomar."
+    );
+    Ok(())
+}
+
 pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<()> {
     let code = RoomCode::generate();
     let (a, mut a_crypto) = crate::session::resolve(server, &code, "Teste de telas A").await?;
     let (b, mut b_crypto) = crate::session::resolve(server, &code, "Teste de telas B").await?;
     let mut a_options = a_crypto.options();
+    a_options.auto_subscribe = false;
     a_options.rtc_config = options.rtc_config.clone();
     let mut b_options = b_crypto.options();
+    b_options.auto_subscribe = false;
     b_options.rtc_config = options.rtc_config.clone();
     let (a, _) = Room::connect(&a.url, &a.token, a_options).await?;
     let (b, _) = Room::connect(&b.url, &b.token, b_options).await?;
@@ -218,6 +292,22 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
             "Câmeras classificadas incorretamente."
         );
         frames(&backend, &screen_a, &[&camera_a, &camera_b]).await?;
+        // Stop just the local playback, then resume the same encrypted track.
+        // Two cameras and both publishers remain connected throughout.
+        *backend.media.selected_track.lock() = None;
+        *backend.media.selected_participant.lock() = None;
+        backend.media.watching.send_replace(WatchPlan::new([camera_a.as_str(), camera_b.as_str()], None));
+        backend.media.latest.lock().take();
+        backend.media.cameras.lock().clear();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while backend.media.cameras.lock().len() != 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.context("Parar de assistir interrompeu as webcams.")?;
+        ensure!(backend.media.latest.lock().is_none(), "Recebeu outra tela depois de parar.");
+        ensure!(a.local_participant().track_publications().len() == 2, "Parar localmente alterou o emissor.");
+        frames(&backend, &screen_a, &[&camera_a, &camera_b]).await?;
+        println!("PASS: parar e retomar a mesma transmissão mantém as webcams e a sala cifrada.");
         frames(&backend, &screen_b, &[&camera_a, &camera_b]).await?;
 
         // Spotlight changes only camera display quality. The existing screen and
@@ -260,6 +350,8 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
         // cameras keep updating and audio remains on the chosen publisher.
         screen_dimensions.store((1920_u64 << 32) | 800, Ordering::Relaxed);
         backend.media.gallery.store(true, Ordering::Relaxed);
+        backend.media.watching.send_replace(WatchPlan::new(
+            [screen_a.as_str(), screen_b.as_str(), camera_a.as_str(), camera_b.as_str()], Some(audio_owner.clone())));
         backend.media.screens.lock().clear();
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
@@ -365,9 +457,6 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
                         streams.remove(&id);
                         if selected.removed(&id) { selected.recover(streams.values(), &id); }
                     }
-                    Event::StreamPaused(id) => {
-                        if selected.removed(&id) { selected.recover(streams.values(), &id); }
-                    }
                     Event::Error(message) => anyhow::bail!(message),
                     _ => {}
                 }
@@ -449,6 +538,7 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
             }
         }).await.context("Sair não encerrou a conexão de mídia.")?;
         ensure!(backend.media.focused_camera.lock().is_none(), "O foco vazou para fora da sessão.");
+        check_subscription_budget(&a, &b, &screen_b).await?;
         Ok::<_, anyhow::Error>(())
     }
     .await;

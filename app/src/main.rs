@@ -16,6 +16,7 @@ mod home_logo;
 mod icons;
 mod local_preview;
 mod participants;
+mod preferences;
 mod protocol;
 mod session;
 mod smoke;

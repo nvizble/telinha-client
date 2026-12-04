@@ -118,17 +118,7 @@ fn offset_from_utf16(text: &str, offset: usize) -> usize {
 }
 
 fn preference_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Telinha");
-    #[cfg(target_os = "macos")]
-    let directory =
-        PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/tech.telinha");
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let directory = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?
-        .join("telinha");
-    Some(directory.join("guest-name.json"))
+    Some(crate::preferences::directory()?.join("guest-name.json"))
 }
 
 pub fn load_name() -> Option<String> {
