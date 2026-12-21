@@ -43,8 +43,8 @@ impl Telinha {
                     }),
             )
             .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
-                if cfg!(target_os = "macos") {
-                    "Escolha a qualidade. O macOS cuida da seleção da janela ou tela."
+                if crate::capture::uses_system_picker() {
+                    "Escolha a qualidade. O sistema cuida da seleção da janela ou tela."
                 } else {
                     "Escolha uma janela ou tela. O áudio você decide ao lado."
                 },
@@ -57,7 +57,7 @@ impl Telinha {
             .flex()
             .flex_col()
             .gap(px(10.));
-        if !cfg!(target_os = "macos") {
+        if !crate::capture::uses_system_picker() {
             let mut tabs = div()
                 .h(px(36.))
                 .p(px(3.))
@@ -148,13 +148,13 @@ impl Telinha {
                     .text_color(rgb(MUTED))
                     .child("Procurando janelas e telas…"),
             );
-        } else if cfg!(target_os = "macos") {
+        } else if crate::capture::uses_system_picker() {
             sources = sources.child(div().flex_1().min_h_0().rounded(px(12.)).border_1().border_color(rgb(LINE))
                 .bg(rgb(SUNK)).p_6().flex().flex_col().items_center().justify_center().gap_4()
                 .child(icon("icons/window.svg", if compact { 44. } else { 64. }, MUTED))
                 .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Sua janela, sua escolha"))
                 .child(div().max_w(px(340.)).text_sm().line_height(px(21.)).text_center().text_color(rgb(MUTED))
-                    .child("Ao começar, escolha uma janela ou tela no seletor do macOS. Só o conteúdo escolhido será compartilhado.")));
+                    .child("Ao começar, escolha uma janela ou tela no seletor do sistema. Só o conteúdo escolhido será compartilhado.")));
         } else if choices.is_empty() {
             sources = sources.child(
                 div()
@@ -301,7 +301,7 @@ impl Telinha {
             }
             sources = sources.child(rows);
         }
-        if !cfg!(target_os = "macos") {
+        if !crate::capture::uses_system_picker() {
             let count = choices.len();
             let label = if count == 0 {
                 "0 fontes".into()
@@ -361,7 +361,7 @@ impl Telinha {
                 .child(div().flex().items_center().gap_2().child(icon("icons/mute.svg", 16., MUTED))
                     .child(div().text_size(px(12.)).child("Compartilhamento sem áudio")))
                 .child(div().text_size(px(11.)).line_height(px(16.)).whitespace_normal()
-                    .child("Esta versão do Mac envia apenas vídeo. Você continua ouvindo as transmissões recebidas.")));
+                    .child("Neste sistema, o app envia apenas vídeo. Você continua ouvindo as transmissões recebidas.")));
         }
         settings = settings.child(div().h(px(1.)).flex_shrink_0().bg(rgb(LINE)));
         let mut quality_choices = div().flex_shrink_0().flex().flex_col().gap(px(7.)).child(
