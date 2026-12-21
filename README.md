@@ -66,12 +66,17 @@ O áudio por aplicativo exige Windows build 20348 ou posterior, como Windows 11.
 
 ## Compilar no Linux (experimental)
 
-Requisitos: Linux x86_64 com driver Vulkan, Git e Rust instalado com rustup.
-No Ubuntu 24.04, instale as dependências de build:
+Requisitos: Linux x86_64 com driver Vulkan, Git, Rust instalado com rustup e
+clang 21 ou posterior, exigido pelo SDK WebRTC. O Ubuntu 24.04 traz uma versão
+mais antiga; use o repositório oficial do LLVM:
 
 ```sh
-sudo apt-get install build-essential pkg-config clang libclang-dev \
+sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+sudo apt-get update
+sudo apt-get install build-essential pkg-config clang-21 libclang-21-dev \
   libglib2.0-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev
+export CC=clang-21 CXX=clang++-21
 ```
 
 Depois compile e execute:
