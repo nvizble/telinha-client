@@ -64,6 +64,28 @@ desenvolvimento mais rápido, acrescente `-DebugBuild`. O script localiza o `fxc
 do SDK; se necessário, informe seu caminho pela variável `GPUI_FXC_PATH`.
 O áudio por aplicativo exige Windows build 20348 ou posterior, como Windows 11.
 
+## Compilar no Linux (experimental)
+
+Requisitos: Linux x86_64 com driver Vulkan, Git e Rust instalado com rustup.
+No Ubuntu 24.04, instale as dependências de build:
+
+```sh
+sudo apt-get install build-essential pkg-config clang libclang-dev \
+  libglib2.0-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev
+```
+
+Depois compile e execute:
+
+```sh
+git clone https://github.com/nvizble/telinha-client.git
+cd telinha-client
+cargo build --locked --release -p telinha
+./target/release/telinha
+```
+
+O suporte cobre Wayland e X11. O compartilhamento envia somente vídeo, sem áudio.
+Ainda não há pacote, registro do protocolo `telinha://` nem atualização automática.
+
 No primeiro build, o Cargo baixa dependências e o SDK nativo WebRTC. Reserve
 vários GB de disco, conexão com a internet e alguns minutos para a compilação.
 
@@ -86,7 +108,7 @@ dist/telinha.app/Contents/MacOS/telinha --camera-probe
 No Windows, `./dist/telinha.exe --camera-probe` também está disponível e já é
 executado pelo script de build. Esse teste usa imagens sintéticas, sem acessar
 a webcam, a tela ou o microfone. Os workflows públicos verificam builds e testes
-nas duas plataformas; não contêm credenciais de produção ou de assinatura.
+nas três plataformas; não contêm credenciais de produção ou de assinatura.
 
 ## Serviço e dados
 
