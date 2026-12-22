@@ -33,41 +33,47 @@ impl Source {
     }
 }
 
+/// macOS and Wayland let the person choose in a system dialog instead of
+/// exposing windows and displays to the app.
+pub fn uses_system_picker() -> bool {
+    cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux")
+            && std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland"))
+}
+
 pub fn sources() -> anyhow::Result<Vec<Source>> {
-    #[cfg(target_os = "macos")]
-    {
-        // ScreenCaptureKit's own picker lists both windows and displays. It also
-        // handles permission without relying on a stale macOS display list.
-        Ok(vec![Source {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if uses_system_picker() {
+        // The system picker lists both windows and displays. It also handles
+        // permission without relying on a stale macOS display list.
+        return Ok(vec![Source {
             id: None,
-            name: "Escolher uma janela ou tela no macOS".into(),
+            name: "Escolher uma janela ou tela no sistema".into(),
             kind: DesktopCaptureSourceType::Generic,
-        }])
+        }]);
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let mut result = Vec::new();
-        for kind in [
-            DesktopCaptureSourceType::Window,
-            DesktopCaptureSourceType::Screen,
-        ] {
-            let capturer = DesktopCapturer::new(DesktopCapturerOptions::new(kind))
-                .context("Não deu pra listar as janelas. Confira a permissão de captura.")?;
-            for (index, source) in capturer.get_source_list().into_iter().enumerate() {
-                let name = if source.title().is_empty() {
-                    format!("Tela {}", index + 1)
-                } else {
-                    source.title()
-                };
-                result.push(Source {
-                    id: Some(source.id()),
-                    name,
-                    kind,
-                });
-            }
+    let mut result = Vec::new();
+    for kind in [
+        DesktopCaptureSourceType::Window,
+        DesktopCaptureSourceType::Screen,
+    ] {
+        let capturer = DesktopCapturer::new(DesktopCapturerOptions::new(kind))
+            .context("Não deu pra listar as janelas. Confira a permissão de captura.")?;
+        for (index, source) in capturer.get_source_list().into_iter().enumerate() {
+            let name = if source.title().is_empty() {
+                format!("Tela {}", index + 1)
+            } else {
+                source.title()
+            };
+            result.push(Source {
+                id: Some(source.id()),
+                name,
+                kind,
+            });
         }
-        Ok(result)
     }
+    Ok(result)
 }
 
 pub struct Capture {
