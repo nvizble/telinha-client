@@ -87,6 +87,17 @@ fn empty() -> Value {
 }
 
 #[tokio::test]
+async fn encrypted_rooms_enable_demand_driven_publishing() {
+    let relay = RelayMock::new(vec![(StatusCode::OK, empty())], Duration::ZERO).await;
+    let options = relay.session.options();
+    assert!(options.dynacast);
+    assert_eq!(
+        options.encryption.unwrap().encryption_type,
+        EncryptionType::Gcm
+    );
+}
+
+#[tokio::test]
 async fn transient_http_failures_recover_but_revocation_stops_immediately() {
     let mut relay = RelayMock::new(
         vec![

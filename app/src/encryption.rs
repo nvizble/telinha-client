@@ -125,6 +125,9 @@ impl Session {
 
     pub fn options(&self) -> RoomOptions {
         let mut options = RoomOptions::default();
+        // Let the SFU pause unused sender layers without stopping capture or
+        // the local preview. Manual subscriptions remain a viewer decision.
+        options.dynacast = true;
         options.encryption = Some(E2eeOptions {
             encryption_type: EncryptionType::Gcm,
             key_provider: self.provider.clone(),
