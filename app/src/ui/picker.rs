@@ -344,6 +344,8 @@ impl Telinha {
         }
 
         let mut settings = div()
+            .id("sharing-settings")
+            .overflow_y_scroll()
             .w(px(side_width))
             .flex_shrink_0()
             .min_h_0()
@@ -353,7 +355,7 @@ impl Telinha {
             .pl(px(if compact { 18. } else { 22. }))
             .flex()
             .flex_col()
-            .gap(px(if compact { 11. } else { 16. }));
+            .gap(px(if compact { 9. } else { 12. }));
         if cfg!(target_os = "windows") {
             settings = settings.child(self.audio_options(compact, cx));
         } else {
@@ -364,7 +366,7 @@ impl Telinha {
                     .child("Neste sistema, o app envia apenas vídeo. Você continua ouvindo as transmissões recebidas.")));
         }
         settings = settings.child(div().h(px(1.)).flex_shrink_0().bg(rgb(LINE)));
-        let mut quality_choices = div().flex_shrink_0().flex().flex_col().gap(px(7.)).child(
+        let mut quality_choices = div().flex_shrink_0().flex().flex_col().gap(px(5.)).child(
             div()
                 .mb_1()
                 .text_size(px(12.))
@@ -372,6 +374,7 @@ impl Telinha {
                 .child("Qualidade máxima"),
         );
         for (index, (quality, note)) in [
+            (Quality::QuadHd30, "Até 4 conexões na sala"),
             (Quality::FullHd60, "Mais fluidez"),
             (Quality::FullHd30, "Menos uso do PC"),
             (Quality::Hd60, "Menos banda"),
@@ -380,10 +383,11 @@ impl Telinha {
         .enumerate()
         {
             let selected = self.picker_quality == quality;
+            let unavailable = self.starting || quality.for_room(self.room_connections) != quality;
             quality_choices = quality_choices.child(
                 div()
                     .id(("quality", index))
-                    .h(px(if compact { 44. } else { 52. }))
+                    .h(px(if compact { 38. } else { 44. }))
                     .flex_shrink_0()
                     .px_3()
                     .rounded(px(8.))
@@ -395,9 +399,7 @@ impl Telinha {
                     .gap_3()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(PANEL)))
-                    .when(self.starting, |option| {
-                        option.opacity(0.45).cursor_default()
-                    })
+                    .when(unavailable, |option| option.opacity(0.45).cursor_default())
                     .child(
                         div()
                             .size(px(13.))
@@ -418,14 +420,25 @@ impl Telinha {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_size(px(12.)).child(quality.label()))
-                            .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(note)),
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(14.))
+                                    .child(quality.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child(note),
+                            ),
                     )
                     .when(selected, |option| {
                         option.child(icon("icons/check.svg", 13., FG))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.starting {
+                        if !this.starting && quality.for_room(this.room_connections) == quality {
                             this.picker_quality = quality;
                             cx.notify();
                         }

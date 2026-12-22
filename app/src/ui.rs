@@ -74,6 +74,7 @@ pub struct Telinha {
     notice: Option<(String, Instant)>,
     reconnecting: bool,
     participants: Vec<crate::participants::Person>,
+    room_connections: usize,
     participants_open: bool,
     streams: Vec<RemoteStream>,
     stream_selection: crate::stream_selection::Selection,
@@ -172,6 +173,7 @@ impl Telinha {
             notice: None,
             reconnecting: false,
             participants: vec![],
+            room_connections: 0,
             participants_open: false,
             streams: vec![],
             stream_selection: crate::stream_selection::Selection::default(),
@@ -425,6 +427,7 @@ impl Telinha {
                         Instant::now(),
                     );
                     self.participants.clear();
+                    self.room_connections = 0;
                     self.participants_open = false;
                     self.connection = Connection::Home;
                     self.set_publishing(None);
@@ -442,7 +445,12 @@ impl Telinha {
                 }
                 Event::Notice(message) => self.toast(message),
                 Event::Reconnecting(value) => self.reconnecting = value,
-                Event::Participants(people) => {
+                Event::Participants {
+                    people,
+                    connections,
+                } => {
+                    self.room_connections = connections;
+                    self.picker_quality = self.picker_quality.for_room(connections);
                     for person in &people {
                         if let Some(profile) = &person.profile {
                             self.request_avatar(&profile.avatar_url);
@@ -587,6 +595,11 @@ impl Telinha {
                     if had_preview && !self.local_preview {
                         self.sync_stream_selection(cx);
                     }
+                }
+                Event::ScreenLimited => {
+                    self.quality = Quality::FullHd30;
+                    self.quality_status = None;
+                    self.toast("A sala cresceu. A transmissão passou para 1080p, 30 fps.".into());
                 }
                 Event::CaptureFps(fps) => self.fps = fps,
                 Event::QualityStatus(status) => self.quality_status = Some(status),
@@ -812,6 +825,7 @@ impl Telinha {
             Instant::now(),
         );
         self.participants.clear();
+        self.room_connections = 0;
         self.participants_open = false;
         self.generation += 1;
         self.guest_prompt = None;
@@ -860,6 +874,7 @@ impl Telinha {
         );
         self.guest_prompt = None;
         self.participants.clear();
+        self.room_connections = 0;
         self.participants_open = false;
         self.auto_join.leave(self.call_status.as_ref());
         self.generation += 1;
@@ -1019,7 +1034,7 @@ impl Telinha {
             self.refreshing_sources = true;
         } else {
             self.close_source_picker(cx);
-            self.picker_quality = self.quality;
+            self.picker_quality = self.quality.for_room(self.room_connections);
         }
         if self.publishing.is_some() {
             self.audio_selection = self.sharing_audio;

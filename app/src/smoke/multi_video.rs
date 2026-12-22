@@ -258,8 +258,8 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
                         );
                         streams.insert(stream.id.clone(), stream);
                     }
-                    Event::Participants(people) => {
-                        roster_ready = people.len() == 3
+                    Event::Participants { people, connections } => {
+                        roster_ready = connections == 3 && people.len() == 3
                             && people.iter().filter(|p| p.local).count() == 1
                             && people.iter().filter(|p| p.screen && p.camera).count() == 2
                             && people.iter().all(|p| p.profile.is_none())
@@ -517,7 +517,7 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
                     Event::StreamRemoved(id) if id == screen_a || id == camera_b => {
                         removed.insert(id);
                     }
-                    Event::Participants(people) => {
+                    Event::Participants { people, .. } => {
                         roster_stopped = people.len() == 3
                             && people.iter().filter(|p| p.screen).count() == 1
                             && people.iter().filter(|p| p.camera).count() == 1;

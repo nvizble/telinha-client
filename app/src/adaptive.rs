@@ -1,6 +1,6 @@
 //! Adapt source preparation, not only the encoder's output, using public WebRTC stats.
 //! WebRTC still controls bitrate beneath the publication's maximum. One encrypted
-//! publication is retained through every resolution/FPS change.
+//! publication is retained through automatic resolution/FPS adjustments.
 use livekit::{
     track::LocalVideoTrack,
     webrtc::stats::{OutboundRtpStats, QualityLimitationReason, RtcStats},
@@ -51,17 +51,17 @@ fn profiles(ceiling: Quality) -> Vec<Profile> {
     match ceiling {
         Quality::FullHd60 => PROFILES.to_vec(),
         Quality::FullHd30 => PROFILES[1..].to_vec(),
-        Quality::Hd60 => [
-            Profile {
-                width: 1280,
-                height: 720,
-                fps: 60,
-            },
-            PROFILES[2],
-            PROFILES[3],
-            PROFILES[4],
-        ]
-        .to_vec(),
+        Quality::Hd60 | Quality::QuadHd30 => {
+            let (width, height) = ceiling.dimensions();
+            let mut levels = vec![Profile {
+                width,
+                height,
+                fps: ceiling.fps(),
+            }];
+            let next = if ceiling == Quality::QuadHd30 { 1 } else { 2 };
+            levels.extend_from_slice(&PROFILES[next..]);
+            levels
+        }
     }
 }
 
@@ -135,6 +135,14 @@ impl Control {
     pub fn ceiling(&self) -> Quality {
         self.0.lock().ceiling
     }
+
+    pub fn limit_to_full_hd(&self) {
+        let mut state = self.0.lock();
+        state.ceiling = Quality::FullHd30;
+        if !PROFILES[1..].contains(&state.profile) {
+            state.profile = PROFILES[1];
+        }
+    }
     pub fn status(&self) -> Status {
         self.0.lock().status.clone()
     }
@@ -167,7 +175,11 @@ impl Control {
         let mut state = self.0.lock();
         state.status.sent_fps = sample.map(|s| s.sent_fps);
         state.status.bitrate = sample.map(|s| s.bitrate);
-        if let Some((profile, reason)) = changed {
+        // An outgoing sender's worker can finish a stats request while a
+        // smaller room budget is already in force.
+        if let Some((profile, reason)) = changed
+            && profiles(state.ceiling).contains(&profile)
+        {
             state.profile = profile;
             tracing::info!(
                 event = "quality_adapted",
@@ -567,7 +579,12 @@ mod tests {
 
     #[test]
     fn every_selected_quality_adapts_and_recovers_only_up_to_its_ceiling() {
-        for quality in [Quality::FullHd30, Quality::Hd60, Quality::FullHd60] {
+        for quality in [
+            Quality::FullHd30,
+            Quality::Hd60,
+            Quality::FullHd60,
+            Quality::QuadHd30,
+        ] {
             let control = Control::new(quality);
             assert_eq!(
                 (control.profile().width, control.profile().height),
@@ -590,6 +607,22 @@ mod tests {
         let next = Control::new(Quality::FullHd60);
         next.preserve_profile(&original);
         assert_eq!(next.profile(), PROFILES[3]);
+    }
+
+    #[test]
+    fn quad_hd_steps_down_without_raising_cadence_or_evading_a_room_limit() {
+        let levels = profiles(Quality::QuadHd30);
+        assert_eq!(levels[1], PROFILES[1]);
+        assert!(levels.iter().all(|level| level.fps <= 30));
+        let control = Control::new(Quality::QuadHd30);
+        control.limit_to_full_hd();
+        assert_eq!(control.ceiling(), Quality::FullHd30);
+        control.observe(None, Some((levels[0], "late recovery")));
+        assert_eq!(control.profile(), PROFILES[1]);
+        let already_reduced = Control::new(Quality::QuadHd30);
+        already_reduced.observe(None, Some((PROFILES[3], "load")));
+        already_reduced.limit_to_full_hd();
+        assert_eq!(already_reduced.profile(), PROFILES[3]);
     }
 
     #[test]

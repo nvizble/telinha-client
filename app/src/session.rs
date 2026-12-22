@@ -55,7 +55,10 @@ pub enum Event {
     Error(String),
     Notice(String),
     Reconnecting(bool),
-    Participants(Vec<crate::participants::Person>),
+    Participants {
+        people: Vec<crate::participants::Person>,
+        connections: usize,
+    },
     Sources {
         request: u64,
         result: Result<Vec<Source>, String>,
@@ -71,6 +74,7 @@ pub enum Event {
     StreamRemoved(String),
     StreamSound(crate::sounds::Cue),
     Publishing(Option<(String, Quality)>),
+    ScreenLimited,
     CaptureFps(u64),
     QualityStatus(crate::adaptive::Status),
     Cameras {
@@ -482,8 +486,13 @@ struct SessionRequest {
     guest_name: Option<String>,
 }
 
-fn people_in_room(room: &Room) -> Vec<crate::participants::Person> {
-    crate::participants::roster(
+fn connection_count(room: &Room) -> usize {
+    // A full room update and individual join/leave events can arrive apart.
+    (room.num_participants() as usize).max(room.remote_participants().len() + 1)
+}
+
+fn participants_event(room: &Room) -> Event {
+    let people = crate::participants::roster(
         std::iter::once(Participant::Local(room.local_participant()))
             .chain(
                 room.remote_participants()
@@ -505,7 +514,11 @@ fn people_in_room(room: &Room) -> Vec<crate::participants::Person> {
                         .any(|track| track.source() == TrackSource::Camera && !track.is_muted()),
                 }
             }),
-    )
+    );
+    Event::Participants {
+        people,
+        connections: connection_count(room),
+    }
 }
 
 async fn session(
@@ -557,7 +570,7 @@ async fn session(
         }
     };
     events.send(Event::Connected(receipt));
-    events.send(Event::Participants(people_in_room(&room)));
+    events.send(participants_event(&room));
     tokio::select! {
         _ = shutdown.changed() => {},
         result = encryption.run() => {
@@ -592,6 +605,21 @@ struct Sharing {
 }
 
 impl Sharing {
+    async fn install_track(
+        &mut self,
+        room: &Room,
+        track: LocalVideoTrack,
+        preview: &crate::local_preview::State,
+    ) {
+        let previous = std::mem::replace(&mut self.track, track);
+        previous.disable();
+        let _ = room
+            .local_participant()
+            .unpublish_track(&previous.sid())
+            .await;
+        self._preview = crate::local_preview::Worker::start(self.track.clone(), preview.clone());
+    }
+
     async fn replace_screen(
         &mut self,
         room: &Room,
@@ -606,19 +634,44 @@ impl Sharing {
             // a new video publication before retiring the previous one, so a
             // rejected switch leaves the old screen, audio and camera intact.
             let track = publish_screen(room, &next, name).await?;
-            let previous = std::mem::replace(&mut self.track, track);
-            previous.disable();
-            let _ = room
-                .local_participant()
-                .unpublish_track(&previous.sid())
-                .await;
-            self._preview =
-                crate::local_preview::Worker::start(self.track.clone(), preview.clone());
+            self.install_track(room, track, preview).await;
         }
         self.capture = next;
         self._adaptive =
             crate::adaptive::Worker::start(self.track.clone(), self.capture.control.clone());
         Ok(())
+    }
+}
+
+async fn enforce_room_limit(
+    room: &Room,
+    sharing: &mut Option<Sharing>,
+    events: &Events,
+    preview: &crate::local_preview::State,
+) {
+    let Some(current) = sharing else { return };
+    let quality = current.capture.control.ceiling();
+    if quality != Quality::QuadHd30 || quality.for_room(connection_count(room)) == quality {
+        return;
+    }
+
+    // Stop the expensive sender before negotiating the smaller one. If that
+    // fails, stop screen sharing rather than silently exceeding the room cap.
+    current.track.disable();
+    current.capture.limit_to_full_hd();
+    match publish_screen(room, &current.capture, &current.track.name()).await {
+        Ok(track) => {
+            current.install_track(room, track, preview).await;
+            current._adaptive = crate::adaptive::Worker::start(
+                current.track.clone(),
+                current.capture.control.clone(),
+            );
+            events.send(Event::ScreenLimited);
+        }
+        Err(error) => {
+            unpublish(room, sharing, events).await;
+            events.send(Event::Error(error.to_string()));
+        }
     }
 }
 
@@ -799,7 +852,13 @@ async fn connected(
             Some(result) = preparing_screen.join_next(), if !preparing_screen.is_empty() => {
                 if let Ok((request, source, audio, capture, receiver)) = result && request == share_request {
                     match capture {
-                        Ok(capture) => {
+                        Ok(mut capture) => {
+                            // The room can grow while a system picker is open.
+                            let requested = capture.control.ceiling();
+                            let limited = requested.for_room(connection_count(room)) != requested;
+                            if limited {
+                                capture.limit_to_full_hd();
+                            }
                             let quality = capture.control.ceiling();
                             if let Some(current) = &mut sharing {
                                 if let Err(error) = current.replace_screen(room, capture, &source.name, &media.preview).await {
@@ -832,6 +891,10 @@ async fn connected(
                             capture_faults = receiver;
                             previous_frames = 0;
                             events.send(Event::Publishing(Some((source.name, quality))));
+                            if limited {
+                                events.send(Event::ScreenLimited);
+                            }
+                            enforce_room_limit(room, &mut sharing, &events, &media.preview).await;
                         }
                         Err(error) => events.send(Event::Error(error.to_string())),
                     }
@@ -894,6 +957,11 @@ async fn connected(
                 events.send(Event::QualityStatus(sharing.capture.control.status()));
             },
             event = room_events.recv() => {
+                if matches!(&event,
+                    Some(RoomEvent::ParticipantConnected(_) | RoomEvent::RoomUpdated { .. } | RoomEvent::Reconnected)
+                ) {
+                    enforce_room_limit(room, &mut sharing, &events, &media.preview).await;
+                }
                 // Publication events describe actual starts/stops. Subscription
                 // changes also happen on reconnect and must not repeat the cue.
                 let sound = match &event {
@@ -914,7 +982,7 @@ async fn connected(
                     Some(RoomEvent::TrackPublished { publication, participant }) => {
                         announce(&publication, &participant, &events);
                         apply_subscriptions(room, &watching.borrow());
-                        events.send(Event::Participants(people_in_room(room)));
+                        events.send(participants_event(room));
                     }
                     Some(RoomEvent::TrackSubscribed { track, publication, participant }) => {
                         if !publication.is_desired() || !publication.is_subscribed() { continue; }
@@ -947,7 +1015,7 @@ async fn connected(
                                         };
                                         if (kind == VideoKind::Camera || gallery) && last_preview.elapsed() < interval { continue; }
                                         let mut buffer = frame.buffer.to_i420();
-                                        let (width,height) = if kind == VideoKind::Camera || gallery { (preview_width, preview_height) } else { Quality::FullHd30.fit(frame.buffer.width(),frame.buffer.height()) };
+                                        let (width,height) = if kind == VideoKind::Camera || gallery { (preview_width, preview_height) } else { Quality::QuadHd30.fit(frame.buffer.width(),frame.buffer.height()) };
                                         if (width,height) != (frame.buffer.width(), frame.buffer.height()) { buffer = buffer.scale(width as i32,height as i32); }
                                         let mut bgra = vec![0; width as usize * height as usize * 4];
                                         buffer.to_argb(VideoFormatType::ARGB, &mut bgra, width * 4, width as i32, height as i32);
@@ -1004,13 +1072,14 @@ async fn connected(
                         if publication.source() == TrackSource::ScreenshareAudio {
                             apply_subscriptions(room, &watching.borrow());
                         }
-                        events.send(Event::Participants(people_in_room(room)));
+                        events.send(participants_event(room));
                     }
                     Some(RoomEvent::ParticipantConnected(_)) | Some(RoomEvent::ParticipantDisconnected(_))
+                    | Some(RoomEvent::RoomUpdated { .. })
                     | Some(RoomEvent::ParticipantNameChanged { .. }) | Some(RoomEvent::ParticipantMetadataChanged { .. })
                     | Some(RoomEvent::LocalTrackPublished { .. })
                     | Some(RoomEvent::LocalTrackUnpublished { .. }) | Some(RoomEvent::LocalTrackRepublished { .. })
-                    | Some(RoomEvent::TrackMuted { .. }) | Some(RoomEvent::TrackUnmuted { .. }) => events.send(Event::Participants(people_in_room(room))),
+                    | Some(RoomEvent::TrackMuted { .. }) | Some(RoomEvent::TrackUnmuted { .. }) => events.send(participants_event(room)),
                     Some(RoomEvent::Reconnecting) => events.send(Event::Reconnecting(true)),
                     Some(RoomEvent::Reconnected) => {
                         for peer in room.remote_participants().into_values() {
@@ -1019,7 +1088,7 @@ async fn connected(
                             }
                         }
                         apply_subscriptions(room, &watching.borrow());
-                        events.send(Event::Participants(people_in_room(room)));
+                        events.send(participants_event(room));
                         events.send(Event::Reconnecting(false));
                     },
                     Some(RoomEvent::TrackSubscriptionFailed { .. }) => events.send(Event::Notice("Não deu pra receber uma transmissão. Tente sair e entrar de novo.".into())),

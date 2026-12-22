@@ -57,11 +57,17 @@ fn options(
     let simulcast = matches!(codec, VideoCodec::VP8 | VideoCodec::H264)
         && size.width.max(size.height) >= 480
         && w.min(h) < size.width.min(size.height);
+    // Reserve the thumbnail's share of the room's 8 Mbps screen budget.
+    let max_bitrate = if simulcast {
+        bitrate.min(Quality::QuadHd30.bitrate() - PREVIEW_BITRATE)
+    } else {
+        bitrate
+    };
     TrackPublishOptions {
         source,
         video_codec: codec,
         video_encoding: Some(VideoEncoding {
-            max_bitrate: bitrate,
+            max_bitrate,
             max_framerate: f64::from(fps),
         }),
         simulcast,
@@ -98,6 +104,23 @@ mod tests {
             assert_eq!(main.max_bitrate, Some(bitrate));
             assert_eq!(main.max_framerate, Some(fps));
             assert_eq!(main.scale_resolution_down_by, Some(1.));
+        }
+    }
+
+    #[test]
+    fn quad_hd_keeps_both_layers_within_eight_megabits() {
+        let size = VideoResolution {
+            width: 2560,
+            height: 1440,
+        };
+        for codec in [VideoCodec::H264, VideoCodec::VP8, VideoCodec::VP9] {
+            let settings = options(TrackSource::Screenshare, size.clone(), codec, 8_000_000, 30);
+            let encodings = compute_video_encodings(size.width, size.height, &settings);
+            assert_eq!(
+                encodings.iter().filter_map(|e| e.max_bitrate).sum::<u64>(),
+                8_000_000
+            );
+            assert_eq!(encodings[0].max_framerate, Some(30.));
         }
     }
 

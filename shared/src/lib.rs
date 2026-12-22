@@ -287,24 +287,41 @@ pub enum Quality {
     FullHd30,
     Hd60,
     FullHd60,
+    QuadHd30,
 }
 
 impl Quality {
+    pub const MAX_QUAD_HD_CONNECTIONS: usize = 4;
+
+    /// Count connections, including the publisher. Multiple devices signed in
+    /// to one account share a roster entry but still consume separate streams.
+    pub fn for_room(self, connections: usize) -> Self {
+        if self == Self::QuadHd30 && !(1..=Self::MAX_QUAD_HD_CONNECTIONS).contains(&connections) {
+            Self::FullHd30
+        } else {
+            self
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::FullHd30 => "1080p, 30 fps",
             Self::Hd60 => "720p, 60 fps",
             Self::FullHd60 => "1080p, 60 fps",
+            Self::QuadHd30 => "1440p, 30 fps",
         }
     }
     pub fn fps(self) -> u32 {
-        if self == Self::FullHd30 { 30 } else { 60 }
+        match self {
+            Self::FullHd30 | Self::QuadHd30 => 30,
+            Self::Hd60 | Self::FullHd60 => 60,
+        }
     }
     pub fn dimensions(self) -> (u32, u32) {
-        if self == Self::Hd60 {
-            (1280, 720)
-        } else {
-            (1920, 1080)
+        match self {
+            Self::Hd60 => (1280, 720),
+            Self::FullHd30 | Self::FullHd60 => (1920, 1080),
+            Self::QuadHd30 => (2560, 1440),
         }
     }
     pub fn bitrate(self) -> u64 {
@@ -312,6 +329,7 @@ impl Quality {
             Self::FullHd30 => 4_000_000,
             Self::Hd60 => 3_000_000,
             Self::FullHd60 => 6_000_000,
+            Self::QuadHd30 => 8_000_000,
         }
     }
     pub fn fit(self, w: u32, h: u32) -> (u32, u32) {
@@ -469,8 +487,31 @@ mod tests {
     }
 
     #[test]
+    fn quad_hd_requires_a_small_known_room_and_never_upgrades_on_its_own() {
+        let qhd = Quality::QuadHd30;
+        assert_eq!(qhd.fps(), 30);
+        assert_eq!(qhd.bitrate(), 8_000_000);
+        assert_eq!(qhd.fit(3840, 2160), (2560, 1440));
+        assert_eq!(qhd.fit(3440, 1440), (2966, 1242));
+        assert_eq!(qhd.for_room(0), Quality::FullHd30);
+        assert_eq!(qhd.for_room(1), qhd);
+        assert_eq!(qhd.for_room(4), qhd);
+        assert_eq!(qhd.for_room(5), Quality::FullHd30);
+        assert_eq!(qhd.for_room(5).for_room(2), Quality::FullHd30);
+        for quality in [Quality::FullHd30, Quality::Hd60, Quality::FullHd60] {
+            assert_eq!(quality.for_room(100), quality);
+        }
+    }
+
+    #[test]
     fn screen_profiles_bound_pixels_and_preserve_even_frames_on_receive() {
-        for (width, height) in [(1920, 1080), (1280, 720), (854, 480), (640, 360)] {
+        for (width, height) in [
+            (2560, 1440),
+            (1920, 1080),
+            (1280, 720),
+            (854, 480),
+            (640, 360),
+        ] {
             for (w, h) in [
                 (3440, 1440),
                 (5120, 1440),

@@ -114,6 +114,9 @@ struct FramePublisher {
 impl FramePublisher {
     fn publish_bgra(&mut self, w: i32, h: i32, stride: u32, data: &[u8]) -> anyhow::Result<()> {
         let started = Instant::now();
+        // Keep an in-flight frame on its original source if the publication
+        // changes while conversion is running.
+        let output = self.output.lock().clone();
         let profile = self.control.profile();
         if !self.cadence.accepts(started, profile.fps) {
             return Ok(());
@@ -129,7 +132,7 @@ impl FramePublisher {
             .source
             .get_or_insert_with(|| NativeVideoSource::new(VideoResolution { width, height }, true));
         // A zero timestamp lets LiveKit use its clock, also used by its keepalive.
-        let output = self.output.lock().clone().unwrap_or_else(|| native.clone());
+        let output = output.as_ref().unwrap_or(native);
         output.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
         self.frames.fetch_add(1, Ordering::Relaxed);
         self.control.prepared(width, height, started.elapsed());
@@ -157,6 +160,16 @@ fn capture_callback(
 }
 
 impl Capture {
+    /// Redirect the running capture to a smaller source without reopening the
+    /// system picker. LiveKit reads the source dimensions at publication time.
+    pub fn limit_to_full_hd(&mut self) {
+        self.control.limit_to_full_hd();
+        let size = self.control.status();
+        let (width, height) = Quality::FullHd30.fit(size.width, size.height);
+        self.source = NativeVideoSource::new(VideoResolution { width, height }, true);
+        *self.output.lock() = Some(self.source.clone());
+    }
+
     /// Commit a prepared capture to the existing published track. Preparation
     /// uses a separate source, so canceling never changes what viewers receive.
     pub fn replace(&mut self, previous: &Self) {
@@ -367,6 +380,13 @@ mod tests {
         })
         .await
         .expect("Existing published source did not receive the replacement pixels");
+
+        replacement.control.prepared(2560, 1440, Duration::ZERO);
+        replacement.limit_to_full_hd();
+        let size = replacement.source.video_resolution();
+        assert_eq!((size.width, size.height), (1920, 1080));
+        assert_eq!(replacement.control.ceiling(), Quality::FullHd30);
+        assert!(!replacement.stop.load(Ordering::Relaxed));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
