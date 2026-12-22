@@ -68,7 +68,7 @@ impl Converter {
             // ARGBScale only has an exact box prefilter for certain ratios.
             // Above 2:1, first average each 2x2 block, then let I420Scale finish
             // the reduction. A single arbitrary-ratio ARGB resize would alias
-            // fine text/patterns (notably 5120x1440 -> 1920x540).
+            // fine text/patterns (notably 5120x1440 -> 1810x508).
             let (work_width, work_height) = if w as u32 >= width * 2 && h as u32 >= height * 2 {
                 (w as u32 / 2, h as u32 / 2)
             } else {
@@ -144,8 +144,9 @@ mod tests {
     fn ultrawide_downscale_preserves_colors_edges_and_reuses_scratch() {
         let mut converter = Converter::default();
         for (w, h, width, height, scratch_len) in [
-            (3440, 1440, 1920, 802, 1920 * 802 * 4),
-            (5120, 1440, 1920, 540, 2560 * 720 * 4),
+            (3440, 1440, 2224, 930, 0),
+            (5120, 1440, 2714, 762, 2714 * 762 * 4),
+            (7680, 2160, 2714, 762, 3840 * 1080 * 4),
         ] {
             let stride = w * 4 + 32;
             let data = bars(w as usize, h as usize, stride as usize);
@@ -197,9 +198,9 @@ mod tests {
         }
         let mut converter = Converter::default();
         let buffer = converter
-            .convert(w as i32, h as i32, w as u32 * 4, &data, Quality::FullHd30)
+            .convert(w as i32, h as i32, w as u32 * 4, &data, Quality::Hd60)
             .unwrap();
-        assert_eq!((buffer.width(), buffer.height()), (1920, 540));
+        assert_eq!((buffer.width(), buffer.height()), (1810, 508));
         // A one-pixel checkerboard should become uniform mid-gray. Direct
         // arbitrary-ratio ARGBScale leaves a strong moire pattern here.
         assert!(

@@ -398,10 +398,10 @@ mod tests {
         // The same callback reads its controller on every frame. Change its
         // profile without replacing the NativeVideoSource or track.
         // libwebrtc aligns delivered dimensions to four pixels; I420 preparation
-        // only needs two, so the prepared heights 534/802 become 532/800 here.
+        // only needs two, so the prepared 1482×620 and 2224×930 round down.
         for (quality, expected) in [
-            (Quality::Hd60, (1280, 532)),
-            (Quality::FullHd60, (1920, 800)),
+            (Quality::Hd60, (1480, 620)),
+            (Quality::FullHd60, (2224, 928)),
         ] {
             publisher.control = crate::adaptive::Control::new(quality);
             publisher.cadence = crate::adaptive::Cadence::default();

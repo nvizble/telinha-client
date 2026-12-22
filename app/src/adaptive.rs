@@ -486,7 +486,8 @@ mod tests {
             PROFILES[policy.level].width,
             PROFILES[policy.level].height,
         );
-        assert!(fit.0 <= 640 && fit.1 <= 360);
+        assert_eq!(fit, (740, 310));
+        assert!(fit.0 * fit.1 <= 640 * 360);
         assert!((fit.0 as f64 / fit.1 as f64 - 3440. / 1440.).abs() < 0.03);
     }
 

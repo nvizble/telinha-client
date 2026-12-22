@@ -76,8 +76,8 @@ impl Worker {
                     }
                     last = Instant::now();
                     let mut buffer = frame.buffer.to_i420();
-                    let (width, height) = telinha_shared::Quality::Hd60
-                        .fit(frame.buffer.width(), frame.buffer.height());
+                    let (width, height) =
+                        crate::camera::fit(frame.buffer.width(), frame.buffer.height(), 1280, 720);
                     if (width, height) != (frame.buffer.width(), frame.buffer.height()) {
                         buffer = buffer.scale(width as i32, height as i32);
                     }

@@ -320,10 +320,16 @@ impl Quality {
     }
 }
 
-/// Fit even-sized video within a bounding box without stretching or upscaling.
-pub fn fit_video(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    let scale = (max_w as f64 / w.max(1) as f64)
-        .min(max_h as f64 / h.max(1) as f64)
+/// Screen profiles budget pixels. Wide displays can trade unused height for
+/// width, while ordinary and portrait sources keep the profile's height limit.
+/// Keep very thin windows within a 4K-wide encoder surface and align for I420.
+pub fn fit_video(w: u32, h: u32, profile_w: u32, profile_h: u32) -> (u32, u32) {
+    let pixels = f64::from(profile_w) * f64::from(profile_h);
+    let source = f64::from(w.max(2)) * f64::from(h.max(2));
+    let scale = (pixels / source)
+        .sqrt()
+        .min(f64::from(profile_h) / f64::from(h.max(2)))
+        .min(4096.0 / f64::from(w.max(2)))
         .min(1.0);
     (
         ((w as f64 * scale) as u32 & !1).max(2),
@@ -455,8 +461,32 @@ mod tests {
         assert_eq!(Quality::FullHd30.fit(2560, 1440), (1920, 1080));
         assert_eq!(Quality::FullHd30.fit(1080, 1920), (606, 1080));
         assert_eq!(Quality::Hd60.fit(640, 480), (640, 480));
-        assert_eq!(Quality::FullHd30.fit(3440, 1440), (1920, 802));
-        assert_eq!(Quality::FullHd60.fit(5120, 1440), (1920, 540));
-        assert_eq!(Quality::Hd60.fit(3440, 1440), (1280, 534));
+        assert_eq!(Quality::FullHd30.fit(3440, 1440), (2224, 930));
+        assert_eq!(Quality::FullHd60.fit(5120, 1440), (2714, 762));
+        assert_eq!(Quality::Hd60.fit(3440, 1440), (1482, 620));
+        assert_eq!(Quality::FullHd30.fit(2400, 800), (2400, 800));
+        assert_eq!(Quality::FullHd30.fit(16384, 256), (4096, 64));
+    }
+
+    #[test]
+    fn screen_profiles_bound_pixels_and_preserve_even_frames_on_receive() {
+        for (width, height) in [(1920, 1080), (1280, 720), (854, 480), (640, 360)] {
+            for (w, h) in [
+                (3440, 1440),
+                (5120, 1440),
+                (3840, 2160),
+                (1023, 769),
+                (1800, 3200),
+                (16384, 2),
+                (2, 16384),
+                (u32::MAX, u32::MAX),
+            ] {
+                let (x, y) = fit_video(w, h, width, height);
+                assert!(x <= w && y <= h && x <= 4096 && y <= height);
+                assert!(x >= 2 && y >= 2 && x % 2 == 0 && y % 2 == 0);
+                assert!(x * y <= width * height, "{w}×{h} became {x}×{y}");
+                assert_eq!(fit_video(x, y, width, height), (x, y));
+            }
+        }
     }
 }
