@@ -25,6 +25,8 @@ use std::{
 use telinha_shared::{Quality, RoomCode, SessionCredentials};
 use tokio::sync::{mpsc, watch};
 
+#[cfg(test)]
+mod switch_test;
 pub(crate) mod video;
 
 #[cfg(target_os = "windows")]
@@ -624,9 +626,15 @@ impl Sharing {
         name: &str,
         preview: &crate::local_preview::State,
     ) -> anyhow::Result<()> {
-        if self.capture.control.ceiling() == next.control.ceiling() {
+        let previous = self.capture.source.video_resolution();
+        let size = next.source.video_resolution();
+        let same_quality = self.capture.control.ceiling() == next.control.ceiling();
+        // The source's initial dimensions also set the thumbnail scale. A
+        // small window can have no thumbnail at all, even at the same ceiling.
+        if same_quality && (previous.width, previous.height) == (size.width, size.height) {
             next.replace(&self.capture);
         } else {
+            next.control.preserve_profile(&self.capture.control);
             // LiveKit 0.10.1 sets the sender limits at publish time. Prepare
             // a new video publication before retiring the previous one, so a
             // rejected switch leaves the old screen, audio and camera intact.

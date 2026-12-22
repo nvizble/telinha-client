@@ -164,7 +164,9 @@ impl Capture {
     /// system picker. LiveKit reads the source dimensions at publication time.
     pub fn limit_to_full_hd(&mut self) {
         self.control.limit_to_full_hd();
-        let size = self.control.status();
+        // Negotiate for the full ceiling even if adaptive capture is currently
+        // sending smaller frames. This keeps the thumbnail after recovery.
+        let size = self.source.video_resolution();
         let (width, height) = Quality::FullHd30.fit(size.width, size.height);
         self.source = NativeVideoSource::new(VideoResolution { width, height }, true);
         *self.output.lock() = Some(self.source.clone());
@@ -293,7 +295,7 @@ impl Capture {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn prepared(quality: Quality, width: i32, height: i32) -> (FramePublisher, Capture) {
@@ -321,6 +323,25 @@ mod tests {
             output,
         };
         (publisher, capture)
+    }
+
+    // Keep feeding the capture callback, including after the session redirects
+    // it to a new source. No desktop capturer or system picker is opened.
+    pub(crate) fn synthetic_screen(quality: Quality, width: i32, height: i32) -> Capture {
+        let (mut publisher, capture) = prepared(quality, width, height);
+        let stop = capture.stop.clone();
+        tokio::spawn(async move {
+            let pixels = vec![180; (width * height * 4) as usize];
+            let mut tick = tokio::time::interval(Duration::from_millis(33));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while !stop.load(Ordering::Relaxed) {
+                tick.tick().await;
+                publisher
+                    .publish_bgra(width, height, width as u32 * 4, &pixels)
+                    .unwrap();
+            }
+        });
+        capture
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

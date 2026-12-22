@@ -22,6 +22,7 @@ fn default_codec() -> VideoCodec {
 pub(crate) fn screen_options(quality: Quality, size: VideoResolution) -> TrackPublishOptions {
     let codec = match std::env::var("TELINHA_CODEC").as_deref() {
         Ok("h264") => VideoCodec::H264,
+        Ok("vp8") => VideoCodec::VP8,
         Ok("vp9") => VideoCodec::VP9,
         Ok("av1") => VideoCodec::AV1,
         _ => default_codec(),
