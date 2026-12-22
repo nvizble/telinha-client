@@ -2,7 +2,13 @@
 use super::*;
 use crate::capture::tests::synthetic_screen;
 use anyhow::{Result, ensure};
-use livekit::webrtc::{prelude::VideoResolution, video_source::native::NativeVideoSource};
+use livekit::{
+    options::TrackPublishOptions,
+    webrtc::{
+        audio_source::{RtcAudioSource, native::NativeAudioSource},
+        prelude::VideoResolution,
+    },
+};
 use tokio::time::{sleep, timeout};
 
 fn local(url: &str) -> Result<()> {
@@ -25,6 +31,21 @@ async fn guest(
     Ok(room)
 }
 
+async fn wait_for_connections(room: &Room, count: usize) -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        while connection_count(room) != count {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "Expected {count} connections, found {}",
+            connection_count(room)
+        )
+    })
+}
+
 async fn check_screen(
     room: &Room,
     viewer: &Backend,
@@ -32,7 +53,7 @@ async fn check_screen(
     size: (u32, u32),
 ) -> Result<String> {
     let publications = room.local_participant().track_publications();
-    assert_eq!(publications.len(), 2);
+    assert_eq!(publications.len(), 3);
     let screen = publications
         .values()
         .find(|p| p.source() == TrackSource::Screenshare)
@@ -55,25 +76,18 @@ async fn check_screen(
     };
     assert_eq!(encoding.max_bitrate, bitrate);
     let sid = screen.sid().to_string();
-    *viewer.media.selected_track.lock() = Some(sid.clone());
     viewer.media.latest.lock().take();
-    viewer
-        .media
-        .watching
-        .send_replace(WatchPlan::with_spotlight(Some(&sid), [], None));
     let began = Instant::now();
     // The SFU can begin on the thumbnail while WebRTC estimates bandwidth.
     // Require a full-size decoded frame even when the sender already reports
     // both layers as active.
     timeout(Duration::from_secs(30), async {
         loop {
-            if viewer
-                .media
-                .latest
-                .lock()
-                .as_ref()
-                .is_some_and(|p| p.track == sid && (p.width, p.height) == size)
-            {
+            if viewer.media.latest.lock().as_ref().is_some_and(|p| {
+                // The SDK can send black keepalive frames before the old
+                // capture starts feeding this publication.
+                p.track == sid && (p.width, p.height) == size && p.bgra[0] > 20
+            }) {
                 break;
             }
             sleep(Duration::from_millis(50)).await;
@@ -111,9 +125,11 @@ async fn switching_quality_and_fifth_connection_update_the_live_publication() ->
     let room = guest(&server, &code, &mut workers).await?;
     let viewer = Backend::start(server.clone());
     let viewer_events = viewer.events.clone();
+    let media = viewer.media.clone();
     let first_stop = tokio::spawn(async move {
         let mut screens = Vec::new();
         let mut alerts = crate::stream_selection::ScreenAlerts::default();
+        let mut selection = crate::stream_selection::Selection::default();
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         let mut removed = String::new();
         loop {
@@ -123,9 +139,17 @@ async fn switching_quality_and_fifth_connection_update_the_live_publication() ->
                         let start = alerts.started(&screens, &owner);
                         assert!(!start || removed.is_empty(), "A screen switch repeated the start cue");
                     }
-                    Event::StreamAdded(stream) if stream.kind == VideoKind::Screen => screens.push(stream),
+                    Event::StreamAdded(stream) if stream.kind == VideoKind::Screen => {
+                        selection.added(&stream);
+                        screens.retain(|existing| existing.id != stream.id);
+                        screens.push(stream);
+                    }
                     Event::StreamRemoved(id) => {
+                        let selected = selection.removed(&id);
                         alerts.remove(&mut screens, &id, Instant::now());
+                        if selected {
+                            selection.recover(&screens, &id);
+                        }
                         removed = id;
                     }
                     _ => {}
@@ -133,6 +157,15 @@ async fn switching_quality_and_fifth_connection_update_the_live_publication() ->
                 _ = tick.tick() => if !alerts.finished(Instant::now()).is_empty() {
                     return removed;
                 },
+            }
+            // Follow the presenter like the UI does. The assertions below
+            // never tell the viewer which publication to subscribe to.
+            let mut selected = media.selected_track.lock();
+            if selected.as_deref() != selection.track() {
+                *selected = selection.track().map(str::to_owned);
+                media
+                    .watching
+                    .send_replace(WatchPlan::with_spotlight(selection.track(), [], None));
             }
         }
     });
@@ -162,6 +195,20 @@ async fn switching_quality_and_fifth_connection_update_the_live_publication() ->
                 RtcVideoSource::Native(camera.clone()),
             )),
             video::camera_options(camera.video_resolution()),
+        )
+        .await?;
+    // Leave a screen-audio publication attached, without opening a device.
+    let audio = room
+        .local_participant()
+        .publish_track(
+            LocalTrack::Audio(LocalAudioTrack::create_audio_track(
+                "Screen audio",
+                RtcAudioSource::Native(NativeAudioSource::new(Default::default(), 48000, 2, 100)),
+            )),
+            TrackPublishOptions {
+                source: TrackSource::ScreenshareAudio,
+                ..Default::default()
+            },
         )
         .await?;
     let mut sharing = publish(
@@ -196,16 +243,45 @@ async fn switching_quality_and_fifth_connection_update_the_live_publication() ->
         assert_eq!(previous == sid, reuse);
         previous = sid;
     }
+    // Keep this exact 2560x1440 input running across all subsequent changes.
+    let frames = sharing.capture.frames.clone();
+    preview.set_enabled(true);
+    sharing
+        .change_quality(&room, Quality::QuadHd30, &preview)
+        .await?;
+    assert_eq!(
+        sharing.track.sid().as_str(),
+        previous,
+        "same quality is a no-op"
+    );
+    for quality in [
+        Quality::Hd60,
+        Quality::FullHd30,
+        Quality::FullHd60,
+        Quality::QuadHd30,
+    ] {
+        sharing.change_quality(&room, quality, &preview).await?;
+        let sid = check_screen(&room, &viewer, quality, quality.dimensions()).await?;
+        assert_ne!(sid, previous);
+        previous = sid;
+        assert!(Arc::ptr_eq(&frames, &sharing.capture.frames));
+        assert_eq!(sharing.capture.control.ceiling(), quality);
+        let tracks = room.local_participant().track_publications();
+        assert!(tracks.contains_key(&webcam.sid()));
+        assert!(tracks.contains_key(&audio.sid()));
+        timeout(Duration::from_secs(3), async {
+            while preview.take().is_none() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("local preview stopped during live quality change")?;
+    }
     let mut sharing = Some(sharing);
     let mut extra = Vec::new();
     for count in 3..=5 {
         extra.push(guest(&server, &code, &mut workers).await?);
-        timeout(Duration::from_secs(5), async {
-            while connection_count(&room) != count {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await?;
+        wait_for_connections(&room, count).await?;
         enforce_room_limit(&room, &mut sharing, &events, &preview).await;
         if count <= 4 {
             assert_eq!(sharing.as_ref().unwrap().track.sid().as_str(), previous);
@@ -213,13 +289,32 @@ async fn switching_quality_and_fifth_connection_update_the_live_publication() ->
         }
     }
     assert!(matches!(receiver.try_recv()?.event, Event::ScreenLimited));
-    let final_screen = check_screen(&room, &viewer, Quality::FullHd30, (1920, 1080)).await?;
-    assert_ne!(final_screen, previous);
+    let limited = check_screen(&room, &viewer, Quality::FullHd30, (1920, 1080)).await?;
+    assert_ne!(limited, previous);
+    // A click from a stale menu must not bypass the cap, stop the capture or
+    // republish the current profile when there are already five connections.
+    let current = sharing.as_mut().unwrap();
     assert!(
-        room.local_participant()
-            .track_publications()
-            .contains_key(&webcam.sid())
+        current
+            .change_quality(&room, Quality::QuadHd30, &preview)
+            .await
+            .is_err()
     );
+    assert_eq!(current.track.sid().as_str(), limited);
+    assert_eq!(current.capture.control.ceiling(), Quality::FullHd30);
+    // Losing a viewer permits a manual upgrade. It must still know the full
+    // input size after the automatic limit and reuse the same capturer.
+    extra.pop().unwrap().close().await?;
+    wait_for_connections(&room, 4).await?;
+    current
+        .change_quality(&room, Quality::QuadHd30, &preview)
+        .await?;
+    let final_screen = check_screen(&room, &viewer, Quality::QuadHd30, (2560, 1440)).await?;
+    assert_ne!(final_screen, limited);
+    assert!(Arc::ptr_eq(&frames, &current.capture.frames));
+    let tracks = room.local_participant().track_publications();
+    assert!(tracks.contains_key(&webcam.sid()));
+    assert!(tracks.contains_key(&audio.sid()));
     unpublish(&room, &mut sharing, &events).await;
     let stopped = timeout(Duration::from_secs(5), first_stop).await??;
     assert_eq!(

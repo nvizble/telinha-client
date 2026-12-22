@@ -9,7 +9,8 @@ use livekit::webrtc::video_frame::native::VideoFrameBufferExt;
 use livekit::{
     prelude::*,
     webrtc::{
-        prelude::VideoFormatType, video_source::RtcVideoSource,
+        prelude::VideoFormatType,
+        video_source::{RtcVideoSource, native::NativeVideoSource},
         video_stream::native::NativeVideoStream,
     },
 };
@@ -76,6 +77,7 @@ pub enum Event {
     StreamRemoved(String),
     ScreenStarted(String),
     Publishing(Option<(String, Quality)>),
+    QualityChanged(Result<Quality, String>),
     ScreenLimited,
     CaptureFps(u64),
     QualityStatus(crate::adaptive::Status),
@@ -127,6 +129,7 @@ pub enum Command {
         quality: Quality,
         audio: Option<audio::Source>,
     },
+    SetQuality(Quality),
     StopSharing,
     CancelShare,
     Cameras {
@@ -147,6 +150,7 @@ enum SessionCommand {
         quality: Quality,
         audio: Option<audio::Source>,
     },
+    SetQuality(Quality),
     Stop,
     CancelShare,
     StartCamera {
@@ -337,6 +341,11 @@ impl Backend {
                                         quality,
                                         audio,
                                     });
+                                }
+                            }
+                            Command::SetQuality(quality) => {
+                                if let Some((_, tx)) = &current {
+                                    let _ = tx.send(SessionCommand::SetQuality(quality));
                                 }
                             }
                             Command::StopSharing => {
@@ -604,6 +613,34 @@ struct Sharing {
 }
 
 impl Sharing {
+    /// Change the encoder limits without reopening the desktop capturer or
+    /// touching its fault channel, the audio source or the webcam.
+    async fn change_quality(
+        &mut self,
+        room: &Room,
+        quality: Quality,
+        preview: &crate::local_preview::State,
+    ) -> anyhow::Result<()> {
+        // The roster can change between opening the menu and clicking.
+        anyhow::ensure!(
+            quality.for_room(connection_count(room)) == quality,
+            tr!(session.quality_room, max = Quality::MAX_QUAD_HD_CONNECTIONS)
+        );
+        if quality == self.capture.control.ceiling() {
+            return Ok(());
+        }
+        let source = self.capture.source_for(quality);
+        let track = publish_screen_video(room, &source, quality, &self.track.name())
+            .await
+            .context(tr!(session.quality_failed))?;
+        // Only redirect the callback after LiveKit accepts the new sender.
+        self.capture.set_quality(quality, source);
+        self.install_track(room, track, preview).await;
+        self._adaptive =
+            crate::adaptive::Worker::start(self.track.clone(), self.capture.control.clone());
+        Ok(())
+    }
+
     async fn install_track(
         &mut self,
         room: &Room,
@@ -824,6 +861,14 @@ async fn connected(
                     share_request = share_request.wrapping_add(1);
                     preparing_screen.abort_all();
                 },
+                Some(SessionCommand::SetQuality(quality)) => {
+                    if let Some(current) = &mut sharing {
+                        let result = current.change_quality(room, quality, &media.preview).await;
+                        events.send(Event::QualityChanged(result.map(|()| quality).map_err(|e| e.to_string())));
+                        // Someone may have joined during negotiation.
+                        enforce_room_limit(room, &mut sharing, &events, &media.preview).await;
+                    }
+                }
                 Some(SessionCommand::Share { source, quality, audio }) => {
                     share_request = share_request.wrapping_add(1);
                     let request = share_request;
@@ -1128,13 +1173,21 @@ async fn publish_screen(
     capture: &Capture,
     name: &str,
 ) -> anyhow::Result<LocalVideoTrack> {
-    let track =
-        LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(capture.source.clone()));
+    publish_screen_video(room, &capture.source, capture.control.ceiling(), name).await
+}
+
+async fn publish_screen_video(
+    room: &Room,
+    source: &NativeVideoSource,
+    quality: Quality,
+    name: &str,
+) -> anyhow::Result<LocalVideoTrack> {
+    let track = LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source.clone()));
     tokio::time::timeout(
         Duration::from_secs(12),
         room.local_participant().publish_track(
             LocalTrack::Video(track.clone()),
-            video::screen_options(capture.control.ceiling(), capture.source.video_resolution()),
+            video::screen_options(quality, source.video_resolution()),
         ),
     )
     .await
