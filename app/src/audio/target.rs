@@ -12,9 +12,9 @@ use ::windows::Win32::{
 use anyhow::{Context, bail, ensure};
 use livekit::webrtc::desktop_capturer::DesktopCaptureSourceType;
 
-const STALE: &str = "O aplicativo escolhido para o áudio foi fechado ou mudou. Atualize a lista e escolha o aplicativo novamente.";
-const ENDED: &str = "O aplicativo escolhido para o áudio foi encerrado. Escolha outro aplicativo para continuar com som.";
-const BLOCKED: &str = "O áudio do Discord e do Telinha não pode ser compartilhado, para evitar eco. Escolha o jogo ou outro aplicativo.";
+const STALE: &str = tr!(audio.app_changed);
+const ENDED: &str = tr!(audio.app_closed);
+const BLOCKED: &str = tr!(audio.echo_blocked);
 
 fn owner(window_id: u64) -> Option<u32> {
     let mut process_id = 0;
@@ -72,9 +72,7 @@ impl Process {
         match unsafe { WaitForSingleObject(self.handle, 0) } {
             WAIT_TIMEOUT => Ok(()),
             WAIT_OBJECT_0 => bail!(ENDED),
-            _ => bail!(
-                "Não deu pra verificar o aplicativo escolhido para o áudio. Escolha o aplicativo novamente."
-            ),
+            _ => bail!(tr!(audio.verify_failed)),
         }
     }
 
@@ -89,7 +87,7 @@ impl Process {
                 &mut length,
             )
         }
-        .context("Não deu pra identificar o aplicativo de áudio. Atualize a lista.")?;
+        .context(tr!(audio.identify_failed))?;
         let path = String::from_utf16(&path[..length as usize])?;
         let own = std::env::current_exe()?;
         ensure!(

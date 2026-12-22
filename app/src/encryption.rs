@@ -78,12 +78,12 @@ impl Session {
         let relay = credentials
             .e2ee
             .take()
-            .context("O servidor não ofereceu uma sessão criptografada.")?;
+            .context(tr!(encryption.unavailable))?;
         ensure!(
             relay.protocol == PROTOCOL
                 && relay.token.len() == 64
                 && valid_identity(&credentials.identity),
-            "O servidor enviou dados de criptografia incompatíveis."
+            tr!(encryption.incompatible)
         );
         let provider = KeyProvider::new(KeyProviderOptions {
             ratchet_window_size: 0,
@@ -98,7 +98,7 @@ impl Session {
                 0,
                 media.provider_material().as_bytes().to_vec()
             ),
-            "Não foi possível preparar a criptografia de mídia."
+            tr!(encryption.setup_failed)
         );
         Ok(Self {
             identity,

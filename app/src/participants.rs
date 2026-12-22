@@ -41,7 +41,7 @@ pub fn roster(peers: impl IntoIterator<Item = Peer>) -> Vec<Person> {
             .map(|p| p.display_name.clone())
             .unwrap_or_else(|| {
                 if fallback.trim().is_empty() {
-                    "Convidado".into()
+                    tr!(people.guest).into()
                 } else {
                     fallback
                 }

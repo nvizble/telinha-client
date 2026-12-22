@@ -156,7 +156,7 @@ impl Telinha {
             .is_some_and(|id| self.backend.media.selected_track.lock().as_deref() == Some(id));
         let title = stream
             .map(|s| s.title.clone())
-            .unwrap_or_else(|| "Você · sua tela".into());
+            .unwrap_or_else(|| tr!(gallery.own_screen).into());
         let image = id
             .as_ref()
             .and_then(|id| self.screen_images.get(id))
@@ -207,7 +207,7 @@ impl Telinha {
                     .justify_center()
                     .gap_2()
                     .child(icon("icons/monitor.svg", 28., MUTED))
-                    .when(dismissed, |tile| tile.child("Assistir")),
+                    .when(dismissed, |tile| tile.child(tr!(gallery.watch))),
             )
         };
         if let Some(id) = id.as_deref().filter(|_| !dismissed) {
@@ -281,8 +281,8 @@ impl Telinha {
         if count == 0 {
             return session_view::empty_state(
                 "icons/gallery.svg",
-                "Ninguém está transmitindo",
-                "As telas e webcams aparecem juntas aqui.",
+                tr!(gallery.empty),
+                tr!(gallery.hint),
             )
             .into_any_element();
         }
@@ -312,7 +312,7 @@ impl Telinha {
                 }
                 Tile::OwnCamera(id) => self.camera_tile(
                     id,
-                    "Você",
+                    tr!(common.you),
                     self.account.as_ref().map(|a| a.avatar_url.as_str()),
                     true,
                     height,
@@ -337,16 +337,18 @@ impl Telinha {
                         .justify_center()
                         .gap_3()
                         .when(page > 0, |row| {
-                            row.child(quiet_button("gallery-prev", "Anterior").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.gallery_page = page - 1;
-                                    cx.notify();
-                                }),
-                            ))
+                            row.child(
+                                quiet_button("gallery-prev", tr!(gallery.previous)).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.gallery_page = page - 1;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
                         })
                         .child(format!("{} / {}", page + 1, pages))
                         .when(page + 1 < pages, |row| {
-                            row.child(quiet_button("gallery-next", "Próxima").on_click(
+                            row.child(quiet_button("gallery-next", tr!(gallery.next)).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.gallery_page = page + 1;
                                     cx.notify();

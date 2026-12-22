@@ -54,10 +54,7 @@ impl Worker {
         let native_helper = executable.with_file_name("telinha-camera");
         #[cfg(target_os = "macos")]
         if mode != "probe" || native_helper.exists() {
-            ensure!(
-                native_helper.exists(),
-                "Abra o pacote telinha.app para usar a webcam no Mac."
-            );
+            ensure!(native_helper.exists(), tr!(camera.mac_bundle_required));
             command = Command::new(native_helper);
             command.arg(mode);
         } else {
@@ -78,7 +75,7 @@ impl Worker {
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         Ok(Self {
-            child: command.spawn().context("Não deu pra preparar a webcam.")?,
+            child: command.spawn().context(tr!(camera.prepare_failed))?,
             stopped: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -94,20 +91,22 @@ impl Drop for Worker {
 /// Called only when the person opens the webcam picker, never at app startup.
 pub async fn devices() -> anyhow::Result<Vec<Device>> {
     let mut worker = Worker::spawn("list", None)?;
-    let output = worker.child.stdout.take().context("Webcam sem resposta.")?;
+    let output = worker
+        .child
+        .stdout
+        .take()
+        .context(tr!(camera.unresponsive))?;
     let read = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Device>> {
         let mut bytes = Vec::new();
         output.take(65_537).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 65_536, "Lista de webcams inválida.");
-        let response: Result<Vec<Device>, String> = serde_json::from_slice(&bytes)
-            .context("Não deu pra listar as webcams. Confira a permissão de câmera.")?;
+        ensure!(bytes.len() <= 65_536, tr!(camera.invalid_list));
+        let response: Result<Vec<Device>, String> =
+            serde_json::from_slice(&bytes).context(tr!(camera.permission_hint))?;
         response.map_err(anyhow::Error::msg)
     });
     tokio::time::timeout(Duration::from_secs(60), read)
         .await
-        .context(
-            "A webcam demorou para responder. Confira a permissão de câmera e tente novamente.",
-        )??
+        .context(tr!(camera.timeout))??
 }
 
 pub struct Capture {
@@ -123,7 +122,11 @@ impl Capture {
         faults: mpsc::UnboundedSender<(u64, String)>,
     ) -> anyhow::Result<Self> {
         let mut worker = Worker::spawn("capture", Some(&device))?;
-        let mut output = worker.child.stdout.take().context("Webcam sem resposta.")?;
+        let mut output = worker
+            .child
+            .stdout
+            .take()
+            .context(tr!(camera.unresponsive))?;
         let stopped = worker.stopped.clone();
         let preview = Arc::new(Mutex::new(None));
         let thread_preview = preview.clone();
@@ -192,9 +195,10 @@ impl Capture {
                     }
                 }
             })?;
-        let source = tokio::time::timeout(Duration::from_secs(20), first_frame).await
-            .context("A webcam não enviou vídeo. Confira se está conectada e se outro app está usando a câmera.")?
-            .context("A captura da webcam terminou antes de começar.")?
+        let source = tokio::time::timeout(Duration::from_secs(20), first_frame)
+            .await
+            .context(tr!(camera.no_frames))?
+            .context(tr!(camera.ended_early))?
             .map_err(anyhow::Error::msg)?;
         Ok(Self {
             source,
@@ -229,7 +233,7 @@ pub fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u3
 fn frame_len(width: u32, height: u32) -> anyhow::Result<usize> {
     ensure!(
         (2..=4096).contains(&width) && (2..=2160).contains(&height),
-        "A webcam enviou dimensões inválidas."
+        tr!(camera.invalid_size)
     );
     Ok(width as usize * height as usize * 4)
 }
@@ -238,11 +242,11 @@ fn read_frame(input: &mut impl Read) -> anyhow::Result<Frame> {
     let mut header = [0; 8];
     input
         .read_exact(&mut header)
-        .context("A webcam foi desconectada ou parou de responder.")?;
+        .context(tr!(camera.disconnected))?;
     let width = u32::from_le_bytes(header[..4].try_into()?);
     let height = u32::from_le_bytes(header[4..].try_into()?);
     if width == 0 {
-        ensure!(height <= 8192, "Resposta inválida da webcam.");
+        ensure!(height <= 8192, tr!(camera.invalid_reply));
         let mut message = vec![0; height as usize];
         input.read_exact(&mut message)?;
         anyhow::bail!(String::from_utf8_lossy(&message).into_owned());
@@ -250,7 +254,7 @@ fn read_frame(input: &mut impl Read) -> anyhow::Result<Frame> {
     let mut bgra = vec![0; frame_len(width, height)?];
     input
         .read_exact(&mut bgra)
-        .context("O vídeo da webcam foi interrompido.")?;
+        .context(tr!(camera.interrupted))?;
     Ok(Frame {
         width,
         height,
@@ -261,7 +265,7 @@ fn read_frame(input: &mut impl Read) -> anyhow::Result<Frame> {
 fn to_i420(frame: &Frame) -> anyhow::Result<I420Buffer> {
     ensure!(
         frame.bgra.len() == frame_len(frame.width, frame.height)?,
-        "Quadro incompleto da webcam."
+        tr!(camera.incomplete_frame)
     );
     let mut buffer = I420Buffer::new(frame.width, frame.height);
     let (sy, su, sv) = buffer.strides();
@@ -288,7 +292,7 @@ fn permission() -> anyhow::Result<()> {
     });
     ensure!(
         rx.recv_timeout(Duration::from_secs(55)).unwrap_or(false),
-        "Permita o acesso à câmera nas configurações de privacidade do sistema e tente novamente."
+        tr!(camera.permission_required)
     );
     Ok(())
 }
@@ -296,7 +300,7 @@ fn permission() -> anyhow::Result<()> {
 fn list_native() -> anyhow::Result<Vec<Device>> {
     permission()?;
     Ok(nokhwa::query(ApiBackend::Auto)
-        .context("Não deu pra listar as webcams.")?
+        .context(tr!(camera.list_failed))?
         .into_iter()
         .take(64)
         .map(|camera| {
@@ -317,13 +321,13 @@ fn open_native(device: Device) -> anyhow::Result<(Camera, Buffer)> {
     let index = match (device.index, device.id) {
         (Some(index), None) => CameraIndex::Index(index),
         (None, Some(id)) => CameraIndex::String(id),
-        _ => anyhow::bail!("Webcam inválida. Atualize a lista de câmeras."),
+        _ => anyhow::bail!(tr!(camera.invalid_camera)),
     };
     let mut camera = Camera::new(
         index,
         RequestedFormat::new::<RgbAFormat>(RequestedFormatType::None),
     )
-    .context("Não deu pra abrir a webcam. Confira a conexão e a permissão de câmera.")?;
+    .context(tr!(camera.open_failed))?;
     let available = formats::enumerate(|pixel| Ok(camera.compatible_list_by_resolution(pixel)?))?;
     let choices = formats::candidates(&available);
     eprintln!(
@@ -365,12 +369,12 @@ fn decode_frame(frame: &Buffer) -> anyhow::Result<Frame> {
         reader.limits(limits);
         reader
             .decode()
-            .context("Não deu pra ler a imagem JPEG desta webcam.")?
+            .context(tr!(camera.jpeg_failed))?
             .into_rgba8()
     } else {
         frame
             .decode_image::<RgbAFormat>()
-            .context("Não deu pra ler a imagem desta webcam.")?
+            .context(tr!(camera.frame_failed))?
     };
     let (width, height) = pixels.dimensions();
     frame_len(width, height)?;
@@ -388,7 +392,7 @@ fn decode_frame(frame: &Buffer) -> anyhow::Result<Frame> {
 fn normalize_frame(frame: Frame) -> anyhow::Result<Frame> {
     ensure!(
         frame.bgra.len() == frame_len(frame.width, frame.height)?,
-        "Quadro incompleto da webcam."
+        tr!(camera.incomplete_frame)
     );
     // Capture may need a native 4K mode, but never send 4K frames through the
     // child pipe or raise the webcam's existing 720p/30 transmission budget.
@@ -427,9 +431,7 @@ fn capture_native(device: Device, output: &mut impl Write) -> anyhow::Result<()>
                     let frame = if let Some(first) = first.take() {
                         first
                     } else {
-                        camera
-                            .frame()
-                            .context("A webcam foi desconectada ou parou de responder.")?
+                        camera.frame().context(tr!(camera.disconnected))?
                     };
                     match send.try_send(Ok(frame)) {
                         Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
@@ -446,7 +448,7 @@ fn capture_native(device: Device, output: &mut impl Write) -> anyhow::Result<()>
     loop {
         let frame = frames
             .recv_timeout(Duration::from_secs(10))
-            .context("A webcam parou de enviar vídeo. Tente ligá-la novamente.")??;
+            .context(tr!(camera.stalled))??;
         if previous.elapsed() < Duration::from_millis(32) {
             continue;
         }
@@ -487,7 +489,7 @@ pub fn worker_main() -> anyhow::Result<()> {
         Some("capture") => {
             let result = (|| {
                 let device = serde_json::from_str(
-                    &std::env::args().nth(3).context("Webcam não escolhida.")?,
+                    &std::env::args().nth(3).context(tr!(camera.not_selected))?,
                 )?;
                 capture_native(device, &mut output)
             })();
@@ -499,7 +501,7 @@ pub fn worker_main() -> anyhow::Result<()> {
                 output.write_all(bytes)?;
             }
         }
-        _ => anyhow::bail!("Modo de webcam inválido."),
+        _ => anyhow::bail!(tr!(camera.invalid_mode)),
     }
     Ok(())
 }

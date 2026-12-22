@@ -49,7 +49,7 @@ pub fn sources() -> anyhow::Result<Vec<Source>> {
         // permission without relying on a stale macOS display list.
         return Ok(vec![Source {
             id: None,
-            name: "Escolher uma janela ou tela no sistema".into(),
+            name: tr!(capture.system_picker).into(),
             kind: DesktopCaptureSourceType::Generic,
         }]);
     }
@@ -59,10 +59,10 @@ pub fn sources() -> anyhow::Result<Vec<Source>> {
         DesktopCaptureSourceType::Screen,
     ] {
         let capturer = DesktopCapturer::new(DesktopCapturerOptions::new(kind))
-            .context("Não deu pra listar as janelas. Confira a permissão de captura.")?;
+            .context(tr!(capture.list_permission))?;
         for (index, source) in capturer.get_source_list().into_iter().enumerate() {
             let name = if source.title().is_empty() {
-                format!("Tela {}", index + 1)
+                tr!(capture.screen_number, number = index + 1)
             } else {
                 source.title()
             };
@@ -152,7 +152,7 @@ fn capture_callback(
     let error = match catch_unwind(AssertUnwindSafe(callback)) {
         Ok(Ok(())) => return,
         Ok(Err(error)) => error.to_string(),
-        Err(_) => "A captura falhou ao processar a imagem. Tente compartilhar de novo.".into(),
+        Err(_) => tr!(capture.frame_failed).into(),
     };
     stop.store(true, Ordering::Relaxed);
     tracing::error!("{error}");
@@ -203,16 +203,15 @@ impl Capture {
                     let window = window::Target::for_source(&choice)?;
                     let mut options = DesktopCapturerOptions::new(choice.kind);
                     options.set_include_cursor(true);
-                    let mut capturer = DesktopCapturer::new(options).context(
-                        "Não deu pra iniciar a captura. Confira a permissão de gravação de tela.",
-                    )?;
+                    let mut capturer =
+                        DesktopCapturer::new(options).context(tr!(capture.start_failed))?;
                     let source = if let Some(id) = choice.id {
                         Some(
                             capturer
                                 .get_source_list()
                                 .into_iter()
                                 .find(|s| s.id() == id)
-                                .context("A janela foi fechada. Escolha outra janela.")?,
+                                .context(tr!(capture.window_closed))?,
                         )
                     } else {
                         None
@@ -237,9 +236,7 @@ impl Capture {
                             let frame = match result {
                                 Ok(frame) => frame,
                                 Err(CaptureError::Temporary) => return Ok(()),
-                                Err(CaptureError::Permanent) => bail!(
-                                    "A captura terminou. Escolha a janela de novo pra continuar."
-                                ),
+                                Err(CaptureError::Permanent) => bail!(tr!(capture.ended)),
                             };
                             publisher.publish_bgra(
                                 frame.width(),
@@ -279,12 +276,8 @@ impl Capture {
             })?;
         let source = match tokio::time::timeout(Duration::from_secs(45), ready_rx).await {
             Ok(Ok(source)) => source,
-            Ok(Err(_)) => bail!(
-                "Não deu pra capturar. Confira a permissão de gravação de tela e escolha uma janela."
-            ),
-            Err(_) => bail!(
-                "Nenhuma imagem chegou. Escolha uma fonte e confira a permissão de gravação de tela."
-            ),
+            Ok(Err(_)) => bail!(tr!(capture.permission_required)),
+            Err(_) => bail!(tr!(capture.timeout)),
         };
         // Disarm cancellation only after the owner has been constructed.
         let capture = Self {

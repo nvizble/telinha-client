@@ -278,11 +278,7 @@ impl Backend {
                                         Ok::<_, anyhow::Error>((sources, audio_sources))
                                     })
                                     .await
-                                    .unwrap_or_else(|_| {
-                                        Err(anyhow!(
-                                            "Não deu pra listar as janelas. Tente de novo."
-                                        ))
-                                    })
+                                    .unwrap_or_else(|_| Err(anyhow!(tr!(session.list_failed))))
                                     .map_err(|e| e.to_string());
                                     let (result, audio_sources) = match result {
                                         Ok((sources, audio_sources)) => {
@@ -431,12 +427,12 @@ async fn resolve_with_account(
     guest_name: Option<&str>,
     public_key: &str,
 ) -> anyhow::Result<SessionCredentials> {
-    let url = reqwest::Url::parse(server_url).context("Endereço do servidor inválido.")?;
+    let url = reqwest::Url::parse(server_url).context(tr!(session.invalid_server))?;
     anyhow::ensure!(
         url.scheme() == "https"
             || (url.scheme() == "http"
                 && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
-        "Use HTTPS no servidor, ou HTTP apenas em localhost."
+        tr!(session.insecure_server)
     );
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
@@ -455,9 +451,10 @@ async fn resolve_with_account(
             .map_err(|message| anyhow!(message))?;
         request = request.query(&[("guest_name", name)]);
     }
-    let response = request.send().await.map_err(|_| {
-        anyhow!("Não deu pra conectar ao servidor. Confira sua internet e tente de novo.")
-    })?;
+    let response = request
+        .send()
+        .await
+        .map_err(|_| anyhow!(tr!(session.offline)))?;
     if !response.status().is_success() {
         #[derive(serde::Deserialize)]
         struct ErrorResponse {
@@ -467,16 +464,16 @@ async fn resolve_with_account(
             .json::<ErrorResponse>()
             .await
             .map(|e| e.message)
-            .unwrap_or_else(|_| "O servidor não conseguiu abrir a sessão. Tente de novo.".into());
+            .unwrap_or_else(|_| tr!(session.open_failed).into());
         return Err(anyhow!(message));
     }
     let credentials = response
         .json::<SessionCredentials>()
         .await
-        .context("O servidor enviou uma resposta inválida.")?;
+        .context(tr!(session.invalid_response))?;
     anyhow::ensure!(
         credentials.room == code.as_str(),
-        "O servidor respondeu com outra sessão."
+        tr!(session.room_mismatch)
     );
     Ok(credentials)
 }
@@ -550,10 +547,8 @@ async fn session(
             Room::connect(&credentials.url, &credentials.token, options),
         )
         .await
-        .context("A conexão demorou demais. Tente de novo.")?
-        .map_err(|_| {
-            anyhow!("Não deu pra entrar na sessão. Confira a conexão com o servidor de vídeo.")
-        })?;
+        .context(tr!(session.timeout))?
+        .map_err(|_| anyhow!(tr!(session.join_failed)))?;
         let receipt = credentials
             .feedback_token
             .map(|token| crate::feedback::Receipt {
@@ -577,7 +572,7 @@ async fn session(
         _ = shutdown.changed() => {},
         result = encryption.run() => {
             if result.is_err() {
-                events.send(Event::Error("A troca segura de chaves foi interrompida. Entre na sessão novamente.".into()));
+                events.send(Event::Error(tr!(session.keys_interrupted).into()));
             }
         },
         _ = connected(&room, commands, room_events, events.clone(), media, volume) => {},
@@ -941,7 +936,7 @@ async fn connected(
             },
             fault = capture_faults.recv(), if sharing.is_some() => {
                 unpublish(room, &mut sharing, &events).await;
-                events.send(Event::Error(fault.unwrap_or_else(|| "A captura terminou. Escolha a janela de novo para continuar.".into())));
+                events.send(Event::Error(fault.unwrap_or_else(|| tr!(session.capture_ended).into())));
             },
             Some(fault) = audio_errors.recv(), if sharing.is_some() => {
                 #[cfg(target_os = "windows")]
@@ -951,7 +946,7 @@ async fn connected(
                         let _ = tokio::time::timeout(Duration::from_secs(4), room.local_participant().unpublish_track(&publication.sid())).await;
                     }
                 }
-                events.send(Event::Notice(format!("O vídeo continua sem som. {fault}")));
+                events.send(Event::Notice(tr!(session.audio_stopped, fault = fault)));
             },
             _ = tick.tick() => if let Some(sharing) = &sharing {
                 let frames = sharing.capture.frames.load(Ordering::Relaxed);
@@ -989,7 +984,7 @@ async fn connected(
                     Some(RoomEvent::TrackSubscribed { track, publication, participant }) => {
                         if !publication.is_desired() || !publication.is_subscribed() { continue; }
                         if publication.encryption_type() != livekit::e2ee::EncryptionType::Gcm {
-                            events.send(Event::Error("Uma transmissão sem criptografia foi bloqueada. Todos precisam atualizar o Telinha.".into()));
+                            events.send(Event::Error(tr!(session.insecure_track).into()));
                             break;
                         }
                         // The SFU may ignore settings sent before subscription.
@@ -1093,8 +1088,8 @@ async fn connected(
                         events.send(participants_event(room));
                         events.send(Event::Reconnecting(false));
                     },
-                    Some(RoomEvent::TrackSubscriptionFailed { .. }) => events.send(Event::Notice("Não deu pra receber uma transmissão. Tente sair e entrar de novo.".into())),
-                    Some(RoomEvent::Disconnected { .. }) | None => { events.send(Event::Error("A sessão foi desconectada. Tente entrar de novo.".into())); break; },
+                    Some(RoomEvent::TrackSubscriptionFailed { .. }) => events.send(Event::Notice(tr!(session.subscribe_failed).into())),
+                    Some(RoomEvent::Disconnected { .. }) | None => { events.send(Event::Error(tr!(session.disconnected).into())); break; },
                     _ => {},
                 }
             }
@@ -1104,7 +1099,7 @@ async fn connected(
 
 async fn publish_camera(room: &Room, capture: &camera::Capture) -> anyhow::Result<()> {
     let track = LocalVideoTrack::create_video_track(
-        "Webcam",
+        tr!(session.webcam),
         RtcVideoSource::Native(capture.source.clone()),
     );
     tokio::time::timeout(
@@ -1115,8 +1110,8 @@ async fn publish_camera(room: &Room, capture: &camera::Capture) -> anyhow::Resul
         ),
     )
     .await
-    .context("A conexão demorou para publicar a webcam. Tente novamente.")?
-    .context("Não deu pra publicar a webcam. Confira a conexão e tente novamente.")?;
+    .context(tr!(session.camera_timeout))?
+    .context(tr!(session.camera_failed))?;
     Ok(())
 }
 
@@ -1141,8 +1136,8 @@ async fn publish_screen(
         ),
     )
     .await
-    .context("A conexão demorou para publicar a tela. Tente novamente.")?
-    .context("Não deu pra publicar a tela. Tente de novo.")?;
+    .context(tr!(session.publish_timeout))?
+    .context(tr!(session.publish_failed))?;
     Ok(track)
 }
 
@@ -1198,8 +1193,8 @@ async fn publish_audio(
 ) -> Option<audio::windows::ProcessAudio> {
     if let Some(application) = audio_application {
         let name = match &application {
-            audio::Source::Desktop => "Áudio do desktop",
-            audio::Source::Application(_) => "Áudio do aplicativo",
+            audio::Source::Desktop => tr!(session.desktop_audio),
+            audio::Source::Application(_) => tr!(session.app_audio),
         };
         let result = async {
             let capture = audio::windows::ProcessAudio::start(application, audio_faults).await?;
@@ -1218,15 +1213,18 @@ async fn publish_audio(
                 ),
             )
             .await
-            .context("A conexão demorou para publicar o som do programa.")?
-            .context("Não deu pra publicar o som do programa.")?;
+            .context(tr!(session.audio_timeout))?
+            .context(tr!(session.audio_failed))?;
             Ok::<_, anyhow::Error>(capture)
         }
         .await;
         match result {
             Ok(capture) => Some(capture),
             Err(error) => {
-                events.send(Event::Notice(format!("O vídeo continua sem som. {error} O áudio por programa requer Windows build 20348 ou posterior.")));
+                events.send(Event::Notice(tr!(
+                    session.audio_requirements,
+                    error = error
+                )));
                 None
             }
         }

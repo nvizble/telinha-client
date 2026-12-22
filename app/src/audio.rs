@@ -99,7 +99,7 @@ pub async fn play(
             let start = || -> anyhow::Result<_> {
                 let device = cpal::default_host()
                     .default_output_device()
-                    .context("Nenhuma saída de áudio encontrada.")?;
+                    .context(tr!(audio.no_output))?;
                 let supported = device.default_output_config()?;
                 let format = supported.sample_format();
                 let config: cpal::StreamConfig = supported.into();
@@ -124,7 +124,7 @@ pub async fn play(
                     cpal::SampleFormat::F32 => stream::<f32>(&device, &config, output, volume)?,
                     cpal::SampleFormat::I16 => stream::<i16>(&device, &config, output, volume)?,
                     cpal::SampleFormat::U16 => stream::<u16>(&device, &config, output, volume)?,
-                    _ => anyhow::bail!("Formato da saída de áudio não suportado."),
+                    _ => anyhow::bail!(tr!(audio.unsupported_output)),
                 };
                 stream.play()?;
                 Ok((stream, config, input))
@@ -324,7 +324,7 @@ pub mod windows {
                         if worker_stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        let message = format!("Não deu pra capturar o áudio escolhido: {error}");
+                        let message = tr!(audio.capture_error, error = error);
                         if let Some(tx) = ready_tx.take() {
                             let _ = tx.send(Err(message));
                         } else {
@@ -337,16 +337,14 @@ pub mod windows {
                 if let Err(error) = feed_source(&audio_source, pcm_rx).await
                     && !delivery_stop.swap(true, Ordering::Relaxed)
                 {
-                    let _ = delivery_faults.send(format!(
-                        "O envio de áudio foi interrompido. Escolha o aplicativo novamente: {error}"
-                    ));
+                    let _ = delivery_faults.send(tr!(audio.send_error, error = error));
                 }
             });
             let capture = Self { source, stop, task };
             tokio::time::timeout(Duration::from_secs(10), ready_rx)
                 .await
-                .context("A captura de áudio demorou demais.")?
-                .context("Não deu pra iniciar o áudio escolhido.")?
+                .context(tr!(audio.capture_timeout))?
+                .context(tr!(audio.start_failed))?
                 .map_err(anyhow::Error::msg)?;
             Ok(capture)
         }

@@ -37,18 +37,18 @@ impl Telinha {
                     .text_size(px(if compact { 21. } else { 24. }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if self.publishing.is_some() {
-                        "Qual tela você quer transmitir agora?"
+                        tr!(picker.switch_title)
                     } else {
-                        "O que você quer compartilhar?"
+                        tr!(picker.title)
                     }),
             )
             .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
                 if crate::capture::uses_system_picker() {
-                    "Escolha a qualidade. O sistema cuida da seleção da janela ou tela."
+                    tr!(picker.system_hint)
                 } else if cfg!(target_os = "windows") {
-                    "Escolha uma janela ou tela. O áudio você decide ao lado."
+                    tr!(picker.windows_hint)
                 } else {
-                    "Escolha uma janela ou tela e a qualidade do vídeo."
+                    tr!(picker.video_hint)
                 },
             ));
 
@@ -68,8 +68,8 @@ impl Telinha {
                 .flex()
                 .gap(px(3.));
             for (screen, label, path) in [
-                (false, "Janelas", "icons/window.svg"),
-                (true, "Telas", "icons/monitor.svg"),
+                (false, tr!(picker.windows), "icons/window.svg"),
+                (true, tr!(picker.screens), "icons/monitor.svg"),
             ] {
                 let selected = screen == self.source_tab_screen;
                 let count = self
@@ -124,16 +124,21 @@ impl Telinha {
                     .gap_2()
                     .child(tabs)
                     .child(
-                        button_with_icon("refresh", "Atualizar", "icons/refresh.svg", false)
-                            .h(px(34.))
-                            .px_3()
-                            .text_size(px(11.))
-                            .when(disabled, |button| button.opacity(0.45))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.starting && !this.loading_sources {
-                                    this.choose_source(cx);
-                                }
-                            })),
+                        button_with_icon(
+                            "refresh",
+                            tr!(common.refresh),
+                            "icons/refresh.svg",
+                            false,
+                        )
+                        .h(px(34.))
+                        .px_3()
+                        .text_size(px(11.))
+                        .when(disabled, |button| button.opacity(0.45))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.starting && !this.loading_sources {
+                                this.choose_source(cx);
+                            }
+                        })),
                     ),
             );
         }
@@ -148,15 +153,44 @@ impl Telinha {
                     .items_center()
                     .justify_center()
                     .text_color(rgb(MUTED))
-                    .child("Procurando janelas e telas…"),
+                    .child(tr!(picker.loading_sources)),
             );
         } else if crate::capture::uses_system_picker() {
-            sources = sources.child(div().flex_1().min_h_0().rounded(px(12.)).border_1().border_color(rgb(LINE))
-                .bg(rgb(SUNK)).p_6().flex().flex_col().items_center().justify_center().gap_4()
-                .child(icon("icons/window.svg", if compact { 44. } else { 64. }, MUTED))
-                .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Sua janela, sua escolha"))
-                .child(div().max_w(px(340.)).text_sm().line_height(px(21.)).text_center().text_color(rgb(MUTED))
-                    .child("Ao começar, escolha uma janela ou tela no seletor do sistema. Só o conteúdo escolhido será compartilhado.")));
+            sources = sources.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(SUNK))
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .child(icon(
+                        "icons/window.svg",
+                        if compact { 44. } else { 64. },
+                        MUTED,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr!(picker.system_title)),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(340.))
+                            .text_sm()
+                            .line_height(px(21.))
+                            .text_center()
+                            .text_color(rgb(MUTED))
+                            .child(tr!(picker.system_help)),
+                    ),
+            );
         } else if choices.is_empty() {
             sources = sources.child(
                 div()
@@ -170,7 +204,7 @@ impl Telinha {
                     .justify_center()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Nenhuma fonte disponível. Abra um aplicativo e atualize a lista."),
+                    .child(tr!(picker.no_sources)),
             );
         } else {
             let visible: Vec<_> = choices
@@ -224,9 +258,9 @@ impl Telinha {
                                         .child(
                                             div().text_size(px(10.)).text_color(rgb(MUTED)).child(
                                                 if self.source_preview_done.contains(&index) {
-                                                    "Prévia indisponível"
+                                                    tr!(picker.unavailable)
                                                 } else {
-                                                    "Carregando…"
+                                                    tr!(picker.loading)
                                                 },
                                             ),
                                         ),
@@ -305,21 +339,12 @@ impl Telinha {
         }
         if !crate::capture::uses_system_picker() {
             let count = choices.len();
-            let label = if count == 0 {
-                "0 fontes".into()
-            } else {
-                format!(
-                    "{}–{} de {} {}",
-                    page * page_size + 1,
-                    ((page + 1) * page_size).min(count),
-                    count,
-                    if kind == Kind::Screen {
-                        "telas"
-                    } else {
-                        "janelas"
-                    }
-                )
-            };
+            let label = crate::locale::source_range(
+                kind == Kind::Screen,
+                page * page_size + 1,
+                ((page + 1) * page_size).min(count),
+                count,
+            );
             sources = sources.child(
                 div()
                     .h(px(28.))
@@ -361,11 +386,29 @@ impl Telinha {
         if cfg!(target_os = "windows") {
             settings = settings.child(self.audio_options(compact, cx));
         } else {
-            settings = settings.child(div().min_w_0().flex().flex_col().gap_2().text_color(rgb(MUTED))
-                .child(div().flex().items_center().gap_2().child(icon("icons/mute.svg", 16., MUTED))
-                    .child(div().text_size(px(12.)).child("Compartilhamento sem áudio")))
-                .child(div().text_size(px(11.)).line_height(px(16.)).whitespace_normal()
-                    .child("Neste sistema, o app envia apenas vídeo. Você continua ouvindo as transmissões recebidas.")));
+            settings = settings.child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_color(rgb(MUTED))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon("icons/mute.svg", 16., MUTED))
+                            .child(div().text_size(px(12.)).child(tr!(picker.video_only))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .whitespace_normal()
+                            .child(tr!(picker.video_only_help)),
+                    ),
+            );
         }
         settings = settings.child(div().h(px(1.)).flex_shrink_0().bg(rgb(LINE)));
         let mut quality_choices = div().flex_shrink_0().flex().flex_col().gap(px(5.)).child(
@@ -373,17 +416,18 @@ impl Telinha {
                 .mb_1()
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("Qualidade máxima"),
+                .child(tr!(picker.quality)),
         );
-        for (index, (quality, note)) in [
-            (Quality::QuadHd30, "Até 4 conexões na sala"),
-            (Quality::FullHd60, "Mais fluidez"),
-            (Quality::FullHd30, "Menos uso do PC"),
-            (Quality::Hd60, "Menos banda"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let qualities: [(Quality, SharedString); 4] = [
+            (
+                Quality::QuadHd30,
+                tr!(picker.small_room, max = Quality::MAX_QUAD_HD_CONNECTIONS).into(),
+            ),
+            (Quality::FullHd60, tr!(picker.smooth).into()),
+            (Quality::FullHd30, tr!(picker.low_cpu).into()),
+            (Quality::Hd60, tr!(picker.low_data).into()),
+        ];
+        for (index, (quality, note)) in qualities.into_iter().enumerate() {
             let selected = self.picker_quality == quality;
             let unavailable = self.starting || quality.for_room(self.room_connections) != quality;
             quality_choices = quality_choices.child(
@@ -453,13 +497,13 @@ impl Telinha {
         let audio_label = if self.audio_selection == audio_selection::Selection::Off
             || !cfg!(target_os = "windows")
         {
-            "sem áudio".to_owned()
+            tr!(picker.silent).to_owned()
         } else if self.audio_selection == audio_selection::Selection::Desktop {
-            "áudio do desktop".to_owned()
+            tr!(picker.desktop_sound).to_owned()
         } else if let Some(application) = self.selected_audio_application() {
-            format!("áudio de {}", application.name)
+            tr!(picker.audio_from, app = application.name)
         } else {
-            "escolha o áudio".to_owned()
+            tr!(picker.select_audio).to_owned()
         };
         let footer = div()
             .h(px(if compact { 76. } else { 82. }))
@@ -494,7 +538,7 @@ impl Telinha {
                             .child(
                                 selected
                                     .map(|s| s.name.clone())
-                                    .unwrap_or_else(|| "Selecione uma fonte".into()),
+                                    .unwrap_or_else(|| tr!(picker.select_source).into()),
                             ),
                     )
                     .child(
@@ -506,7 +550,7 @@ impl Telinha {
                     ),
             )
             .child(
-                quiet_button("cancel-picker", "Cancelar").on_click(cx.listener(
+                quiet_button("cancel-picker", tr!(common.cancel)).on_click(cx.listener(
                     |this, _, _, cx| {
                         if this.starting {
                             let _ = this.backend.commands.send(Command::CancelShare);
@@ -521,11 +565,11 @@ impl Telinha {
                 button_with_icon(
                     "start",
                     if self.starting {
-                        "Preparando…"
+                        tr!(picker.preparing)
                     } else if self.publishing.is_some() {
-                        "Trocar tela"
+                        tr!(picker.switch)
                     } else {
-                        "Começar a transmitir"
+                        tr!(picker.start)
                     },
                     "icons/share.svg",
                     true,
@@ -630,9 +674,14 @@ impl Telinha {
             .border_color(rgb(LINE))
             .flex()
             .gap(px(2.));
-        for (index, label) in ["Da janela", "Outro app", "Desktop", "Sem áudio"]
-            .into_iter()
-            .enumerate()
+        for (index, label) in [
+            tr!(picker.follow_window),
+            tr!(picker.other_app),
+            tr!(picker.desktop),
+            tr!(picker.mute),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let selected = matches!(
                 (index, self.audio_selection),
@@ -691,30 +740,30 @@ impl Telinha {
         }
         let other = matches!(self.audio_selection, Selection::Application(_));
         let title = if self.audio_selection == Selection::Off {
-            "Compartilhar sem som".into()
+            tr!(picker.muted_title).into()
         } else if self.audio_selection == Selection::Desktop {
-            "Desktop inteiro".into()
+            tr!(picker.desktop_title).into()
         } else {
             self.selected_audio_application()
                 .map(|a| a.name.clone())
-                .unwrap_or_else(|| "Escolher aplicativo".into())
+                .unwrap_or_else(|| tr!(picker.choose_app).into())
         };
         let note = if self.audio_selection == Selection::Off {
-            "A voz continua no Discord"
+            tr!(picker.discord_voice)
         } else if self.audio_selection == Selection::Desktop {
-            "Som dos aplicativos abertos"
+            tr!(picker.desktop_note)
         } else if other {
-            "Somente deste aplicativo"
+            tr!(picker.app_note)
         } else {
-            "Acompanha a janela escolhida"
+            tr!(picker.window_note)
         };
         let help = self
             .audio_selection_warning
             .unwrap_or(match self.audio_selection {
-                Selection::Off => "Só a imagem será transmitida.",
-                Selection::Desktop => "Discord e Telinha excluídos. Evite Discord no navegador.",
-                Selection::FollowWindow => "Seus amigos ouvem só a janela escolhida.",
-                Selection::Application(_) => "Discord e Telinha ficam fora das fontes de áudio.",
+                Selection::Off => tr!(picker.muted_help),
+                Selection::Desktop => tr!(picker.desktop_help),
+                Selection::FollowWindow => tr!(picker.window_help),
+                Selection::Application(_) => tr!(picker.app_help),
             });
         div()
             .flex_shrink_0()
@@ -732,7 +781,7 @@ impl Telinha {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Fonte de áudio"),
+                            .child(tr!(picker.audio_source)),
                     )
                     .child(icon("icons/volume.svg", 15., MUTED)),
             )
@@ -837,9 +886,9 @@ impl Telinha {
             applications =
                 applications.child(div().p_3().text_size(px(11.)).text_color(rgb(MUTED)).child(
                     if self.audio_sources.is_empty() {
-                        "Abra um aplicativo e atualize a lista."
+                        tr!(picker.open_app)
                     } else {
-                        "Nenhum aplicativo encontrado."
+                        tr!(picker.no_apps)
                     },
                 ));
         }
@@ -899,7 +948,7 @@ impl Telinha {
                 div()
                     .text_size(px(10.))
                     .text_color(rgb(MUTED))
-                    .child(format!("{} aplicativos", choices.len())),
+                    .child(crate::locale::app_count(choices.len())),
             );
         let mut arrows = div().flex().items_center().gap_2();
         for next in [false, true] {
@@ -958,7 +1007,7 @@ impl Telinha {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Qual aplicativo vamos ouvir?"),
+                            .child(tr!(picker.audio_title)),
                     )
                     .child(
                         div()
@@ -1001,7 +1050,7 @@ impl Telinha {
                                 FG
                             }))
                             .child(if self.audio_search.is_empty() {
-                                "Buscar aplicativo".into()
+                                tr!(picker.search).into()
                             } else {
                                 self.audio_search.clone()
                             }),
@@ -1013,7 +1062,7 @@ impl Telinha {
                 div()
                     .text_size(px(10.))
                     .text_color(rgb(MUTED))
-                    .child("Discord e Telinha ficam fora da lista."),
+                    .child(tr!(picker.excludes)),
             )
             .into_any_element()
     }

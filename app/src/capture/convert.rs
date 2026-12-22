@@ -48,7 +48,7 @@ impl Converter {
     ) -> anyhow::Result<I420Buffer> {
         ensure!(
             (1..=16384).contains(&w) && (1..=16384).contains(&h),
-            "Dimensões de captura inválidas."
+            tr!(capture.invalid_size)
         );
         ensure!(
             stride >= w as u32 * 4
@@ -56,7 +56,7 @@ impl Converter {
                 && (stride as usize)
                     .checked_mul(h as usize)
                     .is_some_and(|len| data.len() >= len),
-            "O quadro de captura chegou incompleto."
+            tr!(capture.incomplete_frame)
         );
         let (width, height) =
             telinha_shared::fit_video(w as u32, h as u32, dimensions.0, dimensions.1);
@@ -93,7 +93,7 @@ impl Converter {
                     3,
                 )
             };
-            ensure!(status == 0, "Não deu para reduzir a imagem da captura.");
+            ensure!(status == 0, tr!(capture.scale_failed));
             let mut buffer = to_i420(work_width, work_height, packed_stride, &self.scaled_bgra);
             return Ok(if (work_width, work_height) == (width, height) {
                 buffer

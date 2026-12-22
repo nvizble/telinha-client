@@ -72,7 +72,7 @@ impl FeedbackDialog {
             .is_err()
         {
             self.draft
-                .completed(Err("Não foi possível enviar agora. Tente novamente.".into()));
+                .completed(Err(tr!(feedback.network_error).into()));
         }
         cx.notify();
     }
@@ -89,7 +89,7 @@ impl FeedbackDialog {
         self.input_error = if self.input.replace(range, text, marked) {
             None
         } else {
-            Some("Use até 2.000 caracteres, sem caracteres de controle.")
+            Some(tr!(feedback.invalid_comment))
         };
         self.ensure_caret = true;
         cx.notify();
@@ -292,9 +292,9 @@ impl FeedbackDialog {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if audio {
-                                "Qualidade do áudio"
+                                tr!(feedback.audio_rating)
                             } else {
-                                "Qualidade do vídeo"
+                                tr!(feedback.video_rating)
                             }),
                     )
                     .child(div().flex_1())
@@ -305,9 +305,9 @@ impl FeedbackDialog {
                             .text_color(rgb(MUTED))
                             .cursor_pointer()
                             .child(if value.is_none() {
-                                "Não avaliei"
+                                tr!(feedback.unrated)
                             } else {
-                                "Limpar nota"
+                                tr!(feedback.clear)
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.draft.editable() {
@@ -323,9 +323,13 @@ impl FeedbackDialog {
             )
             .child(
                 div().flex().items_center().gap_3().child(stars).child(
-                    div().text_xs().text_color(rgb(MUTED)).child(
-                        value.map_or_else(|| "Opcional".into(), |value| format!("{value}/5")),
-                    ),
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(value.map_or_else(
+                            || tr!(feedback.optional).into(),
+                            |value| format!("{value}/5"),
+                        )),
                 ),
             )
             .into_any_element()
@@ -403,7 +407,7 @@ impl FeedbackDialog {
                         };
                         let placeholder = text.is_empty();
                         let display: SharedString = if placeholder {
-                            "O que funcionou bem? O que podemos melhorar?".into()
+                            tr!(feedback.placeholder).into()
                         } else {
                             text.clone().into()
                         };
@@ -589,15 +593,15 @@ impl Render for FeedbackDialog {
                             .text_size(px(24.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if sent {
-                                "Obrigado pelo feedback!"
+                                tr!(feedback.thanks)
                             } else if self.draft.during_sharing() {
-                                "Como está a transmissão?"
+                                tr!(feedback.live_question)
                             } else {
-                                "Como foi sua sessão?"
+                                tr!(feedback.session_question)
                             }),
                     )
                     .child(
-                        quiet_button("feedback-close", "Fechar")
+                        quiet_button("feedback-close", tr!(common.close))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
@@ -616,10 +620,10 @@ impl Render for FeedbackDialog {
                         .flex_shrink_0()
                         .text_sm()
                         .line_height(px(22.))
-                        .child("Sua avaliação foi enviada à equipe da telinha."),
+                        .child(tr!(feedback.submitted)),
                 )
                 .child(
-                    button("feedback-done", "Concluir", true)
+                    button("feedback-done", tr!(feedback.done), true)
                         .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                 );
         }
@@ -629,12 +633,39 @@ impl Render for FeedbackDialog {
                     .flex_shrink_0()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Você pode responder sem interromper a transmissão."),
+                    .child(tr!(feedback.live_help)),
             );
         }
-        form=form.child(div().flex_shrink_0().text_sm().line_height(px(21.)).text_color(rgb(MUTED)).child("A avaliação é opcional e fica visível à equipe junto com a identificação desta sessão."))
-            .child(self.rating(true,cx)).child(self.rating(false,cx))
-            .child(div().flex_shrink_0().flex().items_center().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Comentário (opcional)")).child(div().flex_1()).child(div().text_xs().text_color(rgb(MUTED)).child(format!("{}/2.000",self.input.text.chars().count()))))
+        form = form
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .line_height(px(21.))
+                    .text_color(rgb(MUTED))
+                    .child(tr!(feedback.privacy)),
+            )
+            .child(self.rating(true, cx))
+            .child(self.rating(false, cx))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr!(feedback.comment)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("{}/2.000", self.input.text.chars().count())),
+                    ),
+            )
             .child(self.comment_field(cx));
         if let Some(error) = self.input_error {
             form = form.child(
@@ -662,11 +693,11 @@ impl Render for FeedbackDialog {
                 .text_xs()
                 .text_color(rgb(MUTED))
                 .child(if sending {
-                    "Enviando… Você pode fechar e continuar usando a telinha."
+                    tr!(feedback.sending_hint)
                 } else if !self.draft.editable() {
-                    "Tentar novamente envia as mesmas respostas."
+                    tr!(feedback.retry_hint)
                 } else {
-                    "Avalie ao menos uma categoria ou deixe um comentário."
+                    tr!(feedback.missing_answer)
                 }),
         )
         .child(
@@ -679,11 +710,11 @@ impl Render for FeedbackDialog {
                     button(
                         "feedback-send",
                         if sending {
-                            "Enviando…"
+                            tr!(feedback.sending)
                         } else if !self.draft.editable() {
-                            "Tentar novamente"
+                            tr!(feedback.retry)
                         } else {
-                            "Enviar avaliação"
+                            tr!(feedback.submit)
                         },
                         true,
                     )
@@ -691,7 +722,7 @@ impl Render for FeedbackDialog {
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                 )
                 .child(
-                    quiet_button("feedback-skip", "Agora não")
+                    quiet_button("feedback-skip", tr!(feedback.later))
                         .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                 ),
         )
@@ -807,7 +838,7 @@ impl Telinha {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Como está a transmissão?"),
+                            .child(tr!(feedback.live_question)),
                     ),
             )
             .child(
@@ -815,7 +846,7 @@ impl Telinha {
                     .text_sm()
                     .line_height(px(20.))
                     .text_color(rgb(MUTED))
-                    .child("Conte pra gente como estão áudio e imagem."),
+                    .child(tr!(feedback.invitation)),
             )
             .child(
                 div()
@@ -823,7 +854,7 @@ impl Telinha {
                     .items_center()
                     .gap_2()
                     .child(
-                        button("sharing-feedback-rate", "Avaliar", true)
+                        button("sharing-feedback-rate", tr!(feedback.rate), true)
                             .h(px(32.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.feedback_dialog.is_none()
@@ -838,7 +869,7 @@ impl Telinha {
                             })),
                     )
                     .child(
-                        quiet_button("sharing-feedback-later", "Agora não")
+                        quiet_button("sharing-feedback-later", tr!(feedback.later))
                             .h(px(32.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.feedback.dismiss_sharing_prompt(this.generation);
@@ -887,10 +918,10 @@ impl Telinha {
                     .flex_1()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Quer contar como foi a sessão anterior?"),
+                    .child(tr!(feedback.previous_session)),
             )
             .child(
-                quiet_button("open-feedback", "Avaliar sessão").on_click(cx.listener(
+                quiet_button("open-feedback", tr!(feedback.rate_session)).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.feedback_open = true;
                         if let Some(dialog) = &this.feedback_dialog {
@@ -901,7 +932,7 @@ impl Telinha {
                 )),
             )
             .child(
-                quiet_button("skip-feedback", "Agora não").on_click(cx.listener(
+                quiet_button("skip-feedback", tr!(feedback.later)).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.feedback_dialog = None;
                         this.feedback_subscription = None;

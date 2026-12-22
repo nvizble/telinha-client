@@ -117,7 +117,7 @@ async fn checked(response: reqwest::Response) -> anyhow::Result<reqwest::Respons
         .await
         .ok()
         .map(|body| body.message)
-        .unwrap_or_else(|| "O servidor não conseguiu concluir o login. Tente novamente.".into());
+        .unwrap_or_else(|| tr!(account.login_failed).into());
     bail!(message)
 }
 
@@ -133,20 +133,20 @@ pub fn avatar_url_is_valid(url: &str) -> bool {
 }
 
 async fn load_avatar(http: reqwest::Client, url: String) -> anyhow::Result<Event> {
-    ensure!(avatar_url_is_valid(&url), "Avatar inválido");
+    ensure!(avatar_url_is_valid(&url), tr!(account.invalid_avatar));
     let mut response = http.get(&url).send().await?.error_for_status()?;
     let mut bytes = vec![];
     while let Some(chunk) = response.chunk().await? {
         ensure!(
             bytes.len() + chunk.len() <= 512 * 1024,
-            "Avatar grande demais"
+            tr!(account.avatar_too_large)
         );
         bytes.extend_from_slice(&chunk);
     }
     let (w, h) = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()?
         .into_dimensions()?;
-    ensure!(w <= 512 && h <= 512, "Avatar grande demais");
+    ensure!(w <= 512 && h <= 512, tr!(account.avatar_too_large));
     let image = image::load_from_memory(&bytes)?
         .thumbnail(64, 64)
         .to_rgba8();
@@ -187,8 +187,8 @@ impl Worker {
                 background.spawn(async move {
                     let mut retry_in = 10;
                     let result: anyhow::Result<CallStatus> = async {
-                        ensure!(server_valid, "O servidor precisa usar HTTPS.");
-                        let saved = saved.context("Entre com Discord para encontrar sua call.")?;
+                        ensure!(server_valid, tr!(account.https_required));
+                        let saved = saved.context(tr!(account.login_for_call))?;
                         let response = http
                             .get(format!("{server}/discord/call"))
                             .bearer_auth(saved)
@@ -209,8 +209,7 @@ impl Worker {
                     let event = match result {
                         Ok(status) => Event::Call(status),
                         Err(_) => Event::CallError {
-                            message: "Não foi possível conferir sua call. Tentando novamente…"
-                                .into(),
+                            message: tr!(account.checking_call_failed).into(),
                             retry_in,
                         },
                     };
@@ -264,40 +263,82 @@ impl Worker {
                     send(
                         &events,
                         generation,
-                        Event::Error("O login requer um servidor HTTPS.".into()),
+                        Event::Error(tr!(account.secure_login).into()),
                     );
                     return;
                 }
                 let result: anyhow::Result<()> = async {
                     match command {
                         Command::Begin(_) => {
-                            let begin: LoginStart = checked(http.post(format!("{server}/auth/discord/start")).send().await?).await?.json().await?;
+                            let begin: LoginStart = checked(
+                                http.post(format!("{server}/auth/discord/start"))
+                                    .send()
+                                    .await?,
+                            )
+                            .await?
+                            .json()
+                            .await?;
                             let browser = reqwest::Url::parse(&begin.browser_url)?;
-                            ensure!(browser.origin() == reqwest::Url::parse(&server)?.origin() && browser.path() == "/auth/discord/open", "O servidor enviou um endereço de login inválido.");
+                            ensure!(
+                                browser.origin() == reqwest::Url::parse(&server)?.origin()
+                                    && browser.path() == "/auth/discord/open",
+                                tr!(account.invalid_login_url)
+                            );
                             *pending.lock() = Some(begin.poll_token.clone());
                             send(&events, generation, Event::Browser(begin.browser_url));
-                            let until = Instant::now() + Duration::from_secs(begin.expires_in.min(600));
+                            let until =
+                                Instant::now() + Duration::from_secs(begin.expires_in.min(600));
                             while Instant::now() < until {
                                 tokio::time::sleep(Duration::from_secs(2)).await;
-                                let status: LoginStatus = checked(http.get(format!("{server}/auth/discord/poll")).bearer_auth(&begin.poll_token).send().await?).await?.json().await?;
+                                let status: LoginStatus = checked(
+                                    http.get(format!("{server}/auth/discord/poll"))
+                                        .bearer_auth(&begin.poll_token)
+                                        .send()
+                                        .await?,
+                                )
+                                .await?
+                                .json()
+                                .await?;
                                 match status {
-                                    LoginStatus::Pending => {},
+                                    LoginStatus::Pending => {}
                                     LoginStatus::Failed { message } => bail!(message),
                                     LoginStatus::Complete { session } => {
-                                        *token.lock() = Some(session.token.clone()); pending.lock().take();
-                                        send(&events, generation, Event::Ready { user: session.user, save_token: Some(session.token) }); return Ok(());
+                                        *token.lock() = Some(session.token.clone());
+                                        pending.lock().take();
+                                        send(
+                                            &events,
+                                            generation,
+                                            Event::Ready {
+                                                user: session.user,
+                                                save_token: Some(session.token),
+                                            },
+                                        );
+                                        return Ok(());
                                     }
                                 }
                             }
-                            bail!("O login expirou. Clique em Entrar com Discord para tentar novamente.");
+                            bail!(tr!(account.login_expired));
                         }
                         Command::Restore(_, saved) => {
-                            let response = http.get(format!("{server}/auth/me")).bearer_auth(&saved).send().await?;
+                            let response = http
+                                .get(format!("{server}/auth/me"))
+                                .bearer_auth(&saved)
+                                .send()
+                                .await?;
                             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                                *token.lock() = None; send(&events, generation, Event::SignedOut { clear_saved: true });
+                                *token.lock() = None;
+                                send(&events, generation, Event::SignedOut { clear_saved: true });
                             } else {
                                 let user = checked(response).await?.json::<UserProfile>().await?;
-                                *token.lock() = Some(saved); send(&events, generation, Event::Ready { user, save_token: None });
+                                *token.lock() = Some(saved);
+                                send(
+                                    &events,
+                                    generation,
+                                    Event::Ready {
+                                        user,
+                                        save_token: None,
+                                    },
+                                );
                             }
                         }
                         Command::Cancel(_) => {
@@ -308,18 +349,26 @@ impl Worker {
                             let saved = token.lock().take();
                             send(&events, generation, Event::SignedOut { clear_saved: true });
                             if let Some(saved) = saved {
-                                checked(http.post(format!("{server}/auth/logout")).bearer_auth(saved).send().await.context("Você saiu neste dispositivo, mas não foi possível revogar a sessão no servidor.")?).await?;
+                                checked(
+                                    http.post(format!("{server}/auth/logout"))
+                                        .bearer_auth(saved)
+                                        .send()
+                                        .await
+                                        .context(tr!(account.logout_failed))?,
+                                )
+                                .await?;
                             }
                         }
                         Command::Avatar(_) | Command::Discover(_) => unreachable!(),
                     }
                     Ok(())
-                }.await;
+                }
+                .await;
                 if let Err(error) = result {
                     send(
                         &events,
                         generation,
-                        Event::Error(format!("Não deu para concluir o login. {error}")),
+                        Event::Error(tr!(account.login_error, error = error)),
                     );
                 }
             }));

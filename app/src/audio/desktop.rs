@@ -113,21 +113,26 @@ type Roots = BTreeSet<(u32, u64)>;
 // The capture and mixer clocks must both keep running during that scan.
 fn discover() -> anyhow::Result<async_channel::Receiver<anyhow::Result<(Instant, Roots)>>> {
     let (sender, receiver) = async_channel::bounded(1);
-    std::thread::Builder::new().name("telinha-audio-devices".into()).spawn(move || {
-        let scan = || -> anyhow::Result<()> {
-            let _com = Com::init()?;
-            while !sender.is_closed() {
-                let at = Instant::now();
-                let roots = mix::roots(&sessions()?, &processes()?);
-                ensure!(roots.len() <= 32,
-                    "Há aplicativos demais para misturar o áudio. Feche alguns ou escolha Outro app.");
-                if sender.send_blocking(Ok((at, roots))).is_err() { break; }
-                std::thread::sleep(Duration::from_secs(1));
+    std::thread::Builder::new()
+        .name("telinha-audio-devices".into())
+        .spawn(move || {
+            let scan = || -> anyhow::Result<()> {
+                let _com = Com::init()?;
+                while !sender.is_closed() {
+                    let at = Instant::now();
+                    let roots = mix::roots(&sessions()?, &processes()?);
+                    ensure!(roots.len() <= 32, tr!(audio.too_many_apps));
+                    if sender.send_blocking(Ok((at, roots))).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Ok(())
+            };
+            if let Err(error) = scan() {
+                let _ = sender.send_blocking(Err(error));
             }
-            Ok(())
-        };
-        if let Err(error) = scan() { let _ = sender.send_blocking(Err(error)); }
-    })?;
+        })?;
     Ok(receiver)
 }
 
@@ -172,9 +177,7 @@ impl Stream {
                     Ok(())
                 };
                 if let Err(error) = capture() {
-                    let _ = status.send(Err(
-                        error.context("Não deu pra capturar o áudio do desktop.")
-                    ));
+                    let _ = status.send(Err(error.context(tr!(audio.desktop_failed))));
                 }
             })?;
         Ok(Self {
@@ -244,7 +247,7 @@ pub(super) fn run(
                 }
             }
             Err(async_channel::TryRecvError::Closed) => {
-                bail!("A lista de aplicativos de áudio foi interrompida.")
+                bail!(tr!(audio.list_interrupted))
             }
             Err(async_channel::TryRecvError::Empty) => {}
         }

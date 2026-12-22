@@ -43,6 +43,7 @@ libc = ">=0.2.150, <0.2.190"
 
 [build-dependencies]
 cc = "1"
+serde_json.workspace = true
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3"
