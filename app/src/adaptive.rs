@@ -195,13 +195,13 @@ struct Sample {
 
 #[derive(Default)]
 struct Sampler {
-    previous: Option<(Instant, OutboundRtpStats)>,
+    previous: Option<(Instant, OutboundRtpStats, u64)>,
     remote_report: Option<(String, u64, Instant)>,
 }
 
 impl Sampler {
     fn sample(&mut self, now: Instant, stats: &[RtcStats]) -> Option<Sample> {
-        let current = stats.iter().find_map(|stat| match stat {
+        let layers = stats.iter().filter_map(|stat| match stat {
             RtcStats::OutboundRtp(out)
                 if out.stream.kind == "video" && out.outbound.frame_width > 0 =>
             {
@@ -209,12 +209,24 @@ impl Sampler {
             }
             _ => None,
         });
+        // The SDK reports one counter set per RID in arbitrary order. Use the
+        // largest active layer for FPS, loss and encoder load, and account for
+        // all bytes (including the last counters of paused layers) in the HUD.
+        let total_bytes = layers.clone().map(|out| out.sent.bytes_sent).sum::<u64>();
+        let current = layers.max_by_key(|out| {
+            let video = &out.outbound;
+            (
+                video.active,
+                u64::from(video.frame_width) * u64::from(video.frame_height),
+                video.frame_width,
+            )
+        });
         let Some(current) = current else {
             self.previous = None;
             self.remote_report = None;
             return None;
         };
-        let previous = self.previous.replace((now, current.clone()))?;
+        let previous = self.previous.replace((now, current.clone(), total_bytes))?;
         let seconds = now.checked_duration_since(previous.0)?.as_secs_f64();
         if current.rtc.id != previous.1.rtc.id
             || !(0.25..=6.).contains(&seconds)
@@ -231,10 +243,7 @@ impl Sampler {
             .outbound
             .frames_sent
             .checked_sub(previous.1.outbound.frames_sent)?;
-        let bytes = current
-            .sent
-            .bytes_sent
-            .checked_sub(previous.1.sent.bytes_sent)?;
+        let bytes = total_bytes.checked_sub(previous.2)?;
         let encode = current.outbound.total_encode_time - previous.1.outbound.total_encode_time;
         if !encode.is_finite() || encode < 0. {
             return None;
@@ -621,6 +630,54 @@ mod tests {
             );
             if step > 0 {
                 assert_eq!(sample.unwrap().network_observed, step != 5);
+            }
+        }
+    }
+
+    #[test]
+    fn simulcast_uses_the_active_main_layer_and_counts_all_sent_bytes() {
+        let mut main = OutboundRtpStats::default();
+        main.stream.kind = "video".into();
+        main.outbound.active = true;
+        main.rtc.id = "main".into();
+        main.outbound.frame_width = 1920;
+        main.outbound.frame_height = 1080;
+        let mut low = main.clone();
+        low.rtc.id = "thumbnail".into();
+        low.outbound.frame_width = 640;
+        low.outbound.frame_height = 360;
+        let mut sampler = Sampler::default();
+        let start = Instant::now();
+        for step in 0..4 {
+            main.rtc.timestamp += 1;
+            low.rtc.timestamp += 1;
+            main.outbound.active = step < 2;
+            if main.outbound.active {
+                main.sent.bytes_sent += 1_000_000;
+                main.outbound.frames_sent += 120;
+            }
+            low.sent.bytes_sent += 100_000;
+            low.outbound.frames_sent += 20;
+            let mut stats = [
+                RtcStats::OutboundRtp(low.clone()),
+                RtcStats::OutboundRtp(main.clone()),
+            ];
+            if step % 2 == 1 {
+                stats.reverse();
+            }
+            let sample = sampler.sample(start + Duration::from_secs(step * 2), &stats);
+            match step {
+                0 | 2 => assert!(sample.is_none()), // new active layer, no delta yet
+                1 => {
+                    let sample = sample.unwrap();
+                    assert_eq!(sample.sent_fps, 60.);
+                    assert_eq!(sample.bitrate, 4_400_000);
+                }
+                _ => {
+                    let sample = sample.unwrap();
+                    assert_eq!(sample.sent_fps, 10.);
+                    assert_eq!(sample.bitrate, 400_000);
+                }
             }
         }
     }

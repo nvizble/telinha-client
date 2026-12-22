@@ -7,7 +7,6 @@ use anyhow::{Context, anyhow};
 use futures_util::StreamExt;
 use livekit::webrtc::video_frame::native::VideoFrameBufferExt;
 use livekit::{
-    options::{TrackPublishOptions, VideoCodec, VideoEncoding},
     prelude::*,
     webrtc::{
         prelude::VideoFormatType, video_source::RtcVideoSource,
@@ -25,6 +24,11 @@ use std::{
 };
 use telinha_shared::{Quality, RoomCode, SessionCredentials};
 use tokio::sync::{mpsc, watch};
+
+pub(crate) mod video;
+
+#[cfg(target_os = "windows")]
+use livekit::options::TrackPublishOptions;
 
 pub struct Pixels {
     pub track: String,
@@ -683,6 +687,16 @@ fn announce(
     }));
 }
 
+fn apply_video_quality(publication: &RemoteTrackPublication, plan: &WatchPlan) {
+    if publication.kind() == TrackKind::Video
+        && publication.simulcasted()
+        && publication.is_subscribed()
+        && let Some(quality) = plan.video_quality(publication.sid().as_str())
+    {
+        publication.set_video_quality(quality);
+    }
+}
+
 pub(crate) fn apply_subscriptions(room: &Room, plan: &WatchPlan) {
     let mut start = Vec::new();
     for peer in room.remote_participants().into_values() {
@@ -707,6 +721,8 @@ pub(crate) fn apply_subscriptions(room: &Room, plan: &WatchPlan) {
                 } else {
                     publication.set_subscribed(false);
                 }
+            } else if wanted {
+                apply_video_quality(&publication, plan);
             }
         }
     }
@@ -906,6 +922,8 @@ async fn connected(
                             events.send(Event::Error("Uma transmissão sem criptografia foi bloqueada. Todos precisam atualizar o Telinha.".into()));
                             break;
                         }
+                        // The SFU may ignore settings sent before subscription.
+                        apply_video_quality(&publication, &watching.borrow());
                         let sid = publication.sid().to_string();
                         if let Some(previous) = tasks.0.remove(&sid) { previous.abort(); }
                         match track {
@@ -923,8 +941,9 @@ async fn connected(
                                         let (preview_width, preview_height, interval) = if kind == VideoKind::Camera {
                                             camera::view_profile(frame.buffer.width(), frame.buffer.height(), !gallery && focus.as_deref() == Some(&stream_id))
                                         } else {
-                                            let (width, height) = camera::fit(frame.buffer.width(), frame.buffer.height(), 640, 360);
-                                            (width, height, Duration::from_millis(100))
+                                            let (max_w, max_h, fps) = video::SCREEN_PREVIEW;
+                                            let (width, height) = camera::fit(frame.buffer.width(), frame.buffer.height(), max_w, max_h);
+                                            (width, height, Duration::from_millis(1000 / u64::from(fps)))
                                         };
                                         if (kind == VideoKind::Camera || gallery) && last_preview.elapsed() < interval { continue; }
                                         let mut buffer = frame.buffer.to_i420();
@@ -1021,20 +1040,7 @@ async fn publish_camera(room: &Room, capture: &camera::Capture) -> anyhow::Resul
         Duration::from_secs(12),
         room.local_participant().publish_track(
             LocalTrack::Video(track),
-            TrackPublishOptions {
-                source: TrackSource::Camera,
-                simulcast: false,
-                video_codec: if cfg!(target_os = "macos") {
-                    VideoCodec::H264
-                } else {
-                    VideoCodec::VP8
-                },
-                video_encoding: Some(VideoEncoding {
-                    max_bitrate: 1_200_000,
-                    max_framerate: 30.,
-                }),
-                ..Default::default()
-            },
+            video::camera_options(capture.source.video_resolution()),
         ),
     )
     .await
@@ -1049,26 +1055,6 @@ struct PublishContext<'a> {
     preview: &'a crate::local_preview::State,
 }
 
-fn screen_options(quality: Quality) -> TrackPublishOptions {
-    TrackPublishOptions {
-        source: TrackSource::Screenshare,
-        simulcast: false,
-        // H.264 on macOS uses VideoToolbox. VP8 is the default elsewhere.
-        video_codec: match std::env::var("TELINHA_CODEC").as_deref() {
-            Ok("h264") => VideoCodec::H264,
-            Ok("vp9") => VideoCodec::VP9,
-            Ok("av1") => VideoCodec::AV1,
-            _ if cfg!(target_os = "macos") => VideoCodec::H264,
-            _ => VideoCodec::VP8,
-        },
-        video_encoding: Some(VideoEncoding {
-            max_bitrate: quality.bitrate(),
-            max_framerate: quality.fps() as f64,
-        }),
-        ..Default::default()
-    }
-}
-
 async fn publish_screen(
     room: &Room,
     capture: &Capture,
@@ -1080,7 +1066,7 @@ async fn publish_screen(
         Duration::from_secs(12),
         room.local_participant().publish_track(
             LocalTrack::Video(track.clone()),
-            screen_options(capture.control.ceiling()),
+            video::screen_options(capture.control.ceiling(), capture.source.video_resolution()),
         ),
     )
     .await
@@ -1117,27 +1103,6 @@ async fn publish(
         #[cfg(target_os = "windows")]
         audio_application,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn screen_sender_limits_follow_the_selected_ceiling_in_both_directions() {
-        for (quality, bitrate, fps) in [
-            (Quality::FullHd30, 4_000_000, 30.),
-            (Quality::FullHd60, 6_000_000, 60.),
-            (Quality::Hd60, 3_000_000, 60.),
-            (Quality::FullHd30, 4_000_000, 30.),
-        ] {
-            let options = screen_options(quality);
-            assert_eq!(options.source, TrackSource::Screenshare);
-            let encoding = options.video_encoding.unwrap();
-            assert_eq!(encoding.max_bitrate, bitrate);
-            assert_eq!(encoding.max_framerate, fps);
-        }
-    }
 }
 
 #[cfg(target_os = "windows")]

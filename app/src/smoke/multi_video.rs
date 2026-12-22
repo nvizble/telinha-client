@@ -3,7 +3,6 @@ use crate::session::{Backend, Command, Event, VideoKind, unpublish_kind};
 use crate::stream_selection::WatchPlan;
 use anyhow::{Context, ensure};
 use livekit::{
-    options::{TrackPublishOptions, VideoCodec, VideoEncoding},
     prelude::*,
     webrtc::{prelude::*, video_source::native::NativeVideoSource},
 };
@@ -44,22 +43,13 @@ async fn publish(
         .local_participant()
         .publish_track(
             LocalTrack::Video(track.clone()),
-            TrackPublishOptions {
-                source,
-                simulcast: false,
-                video_codec: if cfg!(target_os = "macos") {
-                    VideoCodec::H264
-                } else {
-                    VideoCodec::VP8
-                },
-                // Use the desktop's actual camera publication budget. Advertising
-                // 180p and then feeding 720p tests encoder adaptation instead of
-                // the viewer's spotlight/thumbnail transition.
-                video_encoding: (source == TrackSource::Camera).then_some(VideoEncoding {
-                    max_bitrate: 1_200_000,
-                    max_framerate: 30.,
-                }),
-                ..Default::default()
+            if source == TrackSource::Camera {
+                crate::session::video::camera_options(video.video_resolution())
+            } else {
+                crate::session::video::screen_options(
+                    telinha_shared::Quality::FullHd30,
+                    video.video_resolution(),
+                )
             },
         )
         .await
@@ -69,10 +59,14 @@ async fn publish(
 
 async fn frames(backend: &Backend, screen: &str, cameras: &[&str]) -> anyhow::Result<()> {
     *backend.media.selected_track.lock() = Some(screen.to_owned());
-    backend.media.watching.send_replace(WatchPlan::new(
-        std::iter::once(screen).chain(cameras.iter().copied()),
-        backend.media.selected_participant.lock().clone(),
-    ));
+    backend
+        .media
+        .watching
+        .send_replace(WatchPlan::with_spotlight(
+            Some(screen),
+            cameras.iter().copied(),
+            backend.media.selected_participant.lock().clone(),
+        ));
     backend.media.latest.lock().take();
     backend.media.cameras.lock().clear();
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -317,6 +311,11 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
         camera_dimensions.store((1280_u64 << 32) | 720, Ordering::Relaxed);
         for (focused, dimensions) in [(true, (1280, 720)), (false, (640, 360))] {
             *backend.media.focused_camera.lock() = focused.then(|| camera_b.clone());
+            backend.media.watching.send_replace(WatchPlan::with_spotlight(
+                Some(if focused { &camera_b } else { &screen_b }),
+                [camera_a.as_str(), camera_b.as_str()],
+                Some(audio_owner.clone()),
+            ));
             backend.media.cameras.lock().remove(&camera_b);
             tokio::time::timeout(Duration::from_secs(12), async {
                 loop {

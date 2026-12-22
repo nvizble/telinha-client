@@ -74,10 +74,7 @@ impl Telinha {
                 .cameras
                 .iter()
                 .filter(|c| !self.fullscreen && !self.camera_focus.dismissed(c));
-            WatchPlan::new(
-                focus.into_iter().chain(sidebar.map(|c| c.id.as_str())),
-                audio,
-            )
+            WatchPlan::with_spotlight(focus, sidebar.map(|c| c.id.as_str()), audio)
         };
         if self.connection != Connection::Connected {
             plan = WatchPlan::default();
