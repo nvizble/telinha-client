@@ -48,7 +48,7 @@ impl Worker {
             let Ok(client) = client.as_ref().cloned() else {
                 let _ = sender.try_send(Reply {
                     id: submission.id,
-                    result: Err("Não foi possível preparar o envio. Tente novamente.".into()),
+                    result: Err(tr!(feedback.prepare_failed).into()),
                 });
                 continue;
             };
@@ -75,27 +75,20 @@ async fn send(
         .json(request)
         .send()
         .await
-        .map_err(|_| {
-            "Não foi possível confirmar o envio. Confira a conexão e tente novamente.".to_owned()
-        })?;
+        .map_err(|_| tr!(feedback.confirmation_failed).to_owned())?;
     match response.status().as_u16() {
         200..=299 => {
             let response = response
                 .json::<FeedbackResponse>()
                 .await
-                .map_err(|_| "A confirmação não chegou. Tente enviar novamente.".to_owned())?;
+                .map_err(|_| tr!(feedback.confirmation_timeout).to_owned())?;
             if response.id.is_empty() {
-                return Err("A confirmação não chegou. Tente enviar novamente.".into());
+                return Err(tr!(feedback.confirmation_timeout).into());
             }
             Ok(())
         }
-        401 | 403 => Err(
-            "O prazo para avaliar esta sessão terminou. Você pode fechar este formulário.".into(),
-        ),
-        429 => Err("Muitos envios agora. Aguarde um pouco e tente novamente.".into()),
-        _ => Err(
-            "Não foi possível enviar agora. Suas respostas continuam aqui para tentar novamente."
-                .into(),
-        ),
+        401 | 403 => Err(tr!(feedback.expired).into()),
+        429 => Err(tr!(feedback.rate_limited).into()),
+        _ => Err(tr!(feedback.send_failed).into()),
     }
 }

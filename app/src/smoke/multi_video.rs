@@ -3,7 +3,6 @@ use crate::session::{Backend, Command, Event, VideoKind, unpublish_kind};
 use crate::stream_selection::WatchPlan;
 use anyhow::{Context, ensure};
 use livekit::{
-    options::{TrackPublishOptions, VideoCodec, VideoEncoding},
     prelude::*,
     webrtc::{prelude::*, video_source::native::NativeVideoSource},
 };
@@ -20,20 +19,10 @@ use telinha_shared::RoomCode;
 async fn publish(
     room: &Room,
     source: TrackSource,
+    (width, height): (u32, u32),
 ) -> anyhow::Result<(String, NativeVideoSource, LocalVideoTrack)> {
     let video = NativeVideoSource::new(
-        VideoResolution {
-            width: if source == TrackSource::Camera {
-                1280
-            } else {
-                320
-            },
-            height: if source == TrackSource::Camera {
-                720
-            } else {
-                180
-            },
-        },
+        VideoResolution { width, height },
         source != TrackSource::Camera,
     );
     let track = LocalVideoTrack::create_video_track(
@@ -44,22 +33,13 @@ async fn publish(
         .local_participant()
         .publish_track(
             LocalTrack::Video(track.clone()),
-            TrackPublishOptions {
-                source,
-                simulcast: false,
-                video_codec: if cfg!(target_os = "macos") {
-                    VideoCodec::H264
-                } else {
-                    VideoCodec::VP8
-                },
-                // Use the desktop's actual camera publication budget. Advertising
-                // 180p and then feeding 720p tests encoder adaptation instead of
-                // the viewer's spotlight/thumbnail transition.
-                video_encoding: (source == TrackSource::Camera).then_some(VideoEncoding {
-                    max_bitrate: 1_200_000,
-                    max_framerate: 30.,
-                }),
-                ..Default::default()
+            if source == TrackSource::Camera {
+                crate::session::video::camera_options(video.video_resolution())
+            } else {
+                crate::session::video::screen_options(
+                    telinha_shared::Quality::FullHd30,
+                    video.video_resolution(),
+                )
             },
         )
         .await
@@ -67,12 +47,44 @@ async fn publish(
     Ok((publication.sid().to_string(), video, track))
 }
 
+// Check the sender, since local thumbnail scaling alone could mask a full
+// resolution subscription. The SFU debounces pauses for several seconds.
+async fn wait_for_layers(track: &LocalVideoTrack, low: bool, main: bool) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let layers = track.publishing_layers();
+            if layers.len() == 2
+                && layers
+                    .iter()
+                    .any(|layer| layer.rid == "q" && layer.active == low)
+                && layers
+                    .iter()
+                    .any(|layer| layer.rid != "q" && layer.active == main)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "Camadas esperadas na origem (miniatura={low}, principal={main}), recebidas {:?}",
+            track.publishing_layers()
+        )
+    })
+}
+
 async fn frames(backend: &Backend, screen: &str, cameras: &[&str]) -> anyhow::Result<()> {
     *backend.media.selected_track.lock() = Some(screen.to_owned());
-    backend.media.watching.send_replace(WatchPlan::new(
-        std::iter::once(screen).chain(cameras.iter().copied()),
-        backend.media.selected_participant.lock().clone(),
-    ));
+    backend
+        .media
+        .watching
+        .send_replace(WatchPlan::with_spotlight(
+            Some(screen),
+            cameras.iter().copied(),
+            backend.media.selected_participant.lock().clone(),
+        ));
     backend.media.latest.lock().take();
     backend.media.cameras.lock().clear();
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -108,7 +120,7 @@ async fn check_subscription_budget(
     let mut ids = vec![existing.to_owned()];
     let mut sources = Vec::new();
     for _ in 0..6 {
-        let (id, source, _) = publish(sender, TrackSource::Screenshare).await?;
+        let (id, source, _) = publish(sender, TrackSource::Screenshare, (320, 180)).await?;
         ids.push(id);
         sources.push(source);
     }
@@ -181,13 +193,19 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
     let mut key_workers = tokio::task::JoinSet::new();
     key_workers.spawn(async move { a_crypto.run().await });
     key_workers.spawn(async move { b_crypto.run().await });
-    let (mut screen_a, video_a, track_a) = publish(&a, TrackSource::Screenshare).await?;
-    let (mut camera_a, cam_a, _) = publish(&a, TrackSource::Camera).await?;
-    let (screen_b, video_b, _) = publish(&b, TrackSource::Screenshare).await?;
-    let (camera_b, cam_b, _) = publish(&b, TrackSource::Camera).await?;
+    let (mut screen_a, video_a, track_a) =
+        publish(&a, TrackSource::Screenshare, (2224, 928)).await?;
+    let (mut camera_a, cam_a, _) = publish(&a, TrackSource::Camera, (320, 180)).await?;
+    let (screen_b, video_b, _) = publish(&b, TrackSource::Screenshare, (320, 180)).await?;
+    let (camera_b, cam_b, _) = publish(&b, TrackSource::Camera, (1280, 720)).await?;
+    let simulcast = crate::session::video::screen_options(
+        telinha_shared::Quality::FullHd30,
+        video_a.video_resolution(),
+    )
+    .simulcast;
     let control = crate::adaptive::Control::new(telinha_shared::Quality::FullHd30);
-    let _adaptive = crate::adaptive::Worker::start(track_a, control.clone());
-    let screen_dimensions = Arc::new(AtomicU64::new((320_u64 << 32) | 180));
+    let _adaptive = crate::adaptive::Worker::start(track_a.clone(), control.clone());
+    let screen_dimensions = Arc::new(AtomicU64::new((2224_u64 << 32) | 928));
     let feed_dimensions = screen_dimensions.clone();
     let camera_dimensions = Arc::new(AtomicU64::new((1280_u64 << 32) | 720));
     let feed_camera_dimensions = camera_dimensions.clone();
@@ -264,8 +282,8 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
                         );
                         streams.insert(stream.id.clone(), stream);
                     }
-                    Event::Participants(people) => {
-                        roster_ready = people.len() == 3
+                    Event::Participants { people, connections } => {
+                        roster_ready = connections == 3 && people.len() == 3
                             && people.iter().filter(|p| p.local).count() == 1
                             && people.iter().filter(|p| p.screen && p.camera).count() == 2
                             && people.iter().all(|p| p.profile.is_none())
@@ -304,6 +322,9 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }).await.context("Parar de assistir interrompeu as webcams.")?;
+        if simulcast {
+            wait_for_layers(&track_a, false, false).await?;
+        }
         ensure!(backend.media.latest.lock().is_none(), "Recebeu outra tela depois de parar.");
         ensure!(a.local_participant().track_publications().len() == 2, "Parar localmente alterou o emissor.");
         frames(&backend, &screen_a, &[&camera_a, &camera_b]).await?;
@@ -317,6 +338,11 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
         camera_dimensions.store((1280_u64 << 32) | 720, Ordering::Relaxed);
         for (focused, dimensions) in [(true, (1280, 720)), (false, (640, 360))] {
             *backend.media.focused_camera.lock() = focused.then(|| camera_b.clone());
+            backend.media.watching.send_replace(WatchPlan::with_spotlight(
+                Some(if focused { &camera_b } else { &screen_b }),
+                [camera_a.as_str(), camera_b.as_str()],
+                Some(audio_owner.clone()),
+            ));
             backend.media.cameras.lock().remove(&camera_b);
             tokio::time::timeout(Duration::from_secs(12), async {
                 loop {
@@ -348,16 +374,20 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
 
         // Both screens must reach distinct bounded slots in gallery mode, while
         // cameras keep updating and audio remains on the chosen publisher.
-        screen_dimensions.store((1920_u64 << 32) | 800, Ordering::Relaxed);
         backend.media.gallery.store(true, Ordering::Relaxed);
         backend.media.watching.send_replace(WatchPlan::new(
             [screen_a.as_str(), screen_b.as_str(), camera_a.as_str(), camera_b.as_str()], Some(audio_owner.clone())));
         backend.media.screens.lock().clear();
+        if simulcast {
+            wait_for_layers(&track_a, true, false).await?;
+            backend.media.screens.lock().clear();
+        }
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 let ready = {
                     let screens = backend.media.screens.lock();
-                    screens.get(&screen_a).is_some_and(|p| p.width == 640 && p.height == 266 && p.bgra[0] < 80)
+                    screens.get(&screen_a).is_some_and(|p| (620..=640).contains(&p.width)
+                        && (256..=268).contains(&p.height) && p.bgra[0] < 80)
                         && screens.get(&screen_b).is_some_and(|p| p.width == 320 && p.bgra[0] > 180)
                 };
                 if ready { break; }
@@ -370,9 +400,13 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
         backend.media.gallery.store(false, Ordering::Relaxed);
         backend.media.screens.lock().clear();
         frames(&backend, &screen_a, &[&camera_a, &camera_b]).await?;
+        if simulcast {
+            wait_for_layers(&track_a, true, true).await?;
+            println!("PASS: o emissor pausa sem espectadores, envia só a miniatura na galeria e retoma a camada principal em destaque.");
+        }
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
-                if backend.media.latest.lock().as_ref().is_some_and(|p| p.width == 1920 && p.height == 800) { break; }
+                if backend.media.latest.lock().as_ref().is_some_and(|p| p.width == 2224 && p.height == 928) { break; }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         }).await.context("A saída da galeria não restaurou a resolução do destaque.")?;
@@ -518,7 +552,7 @@ pub(super) async fn check(server: &str, options: RoomOptions) -> anyhow::Result<
                     Event::StreamRemoved(id) if id == screen_a || id == camera_b => {
                         removed.insert(id);
                     }
-                    Event::Participants(people) => {
+                    Event::Participants { people, .. } => {
                         roster_stopped = people.len() == 3
                             && people.iter().filter(|p| p.screen).count() == 1
                             && people.iter().filter(|p| p.camera).count() == 1;

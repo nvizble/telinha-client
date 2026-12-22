@@ -1,6 +1,6 @@
 //! Adapt source preparation, not only the encoder's output, using public WebRTC stats.
 //! WebRTC still controls bitrate beneath the publication's maximum. One encrypted
-//! publication is retained through every resolution/FPS change.
+//! publication is retained through automatic resolution/FPS adjustments.
 use livekit::{
     track::LocalVideoTrack,
     webrtc::stats::{OutboundRtpStats, QualityLimitationReason, RtcStats},
@@ -51,17 +51,17 @@ fn profiles(ceiling: Quality) -> Vec<Profile> {
     match ceiling {
         Quality::FullHd60 => PROFILES.to_vec(),
         Quality::FullHd30 => PROFILES[1..].to_vec(),
-        Quality::Hd60 => [
-            Profile {
-                width: 1280,
-                height: 720,
-                fps: 60,
-            },
-            PROFILES[2],
-            PROFILES[3],
-            PROFILES[4],
-        ]
-        .to_vec(),
+        Quality::Hd60 | Quality::QuadHd30 => {
+            let (width, height) = ceiling.dimensions();
+            let mut levels = vec![Profile {
+                width,
+                height,
+                fps: ceiling.fps(),
+            }];
+            let next = if ceiling == Quality::QuadHd30 { 1 } else { 2 };
+            levels.extend_from_slice(&PROFILES[next..]);
+            levels
+        }
     }
 }
 
@@ -132,6 +132,17 @@ impl Control {
     pub fn profile(&self) -> Profile {
         self.0.lock().profile
     }
+    pub fn ceiling(&self) -> Quality {
+        self.0.lock().ceiling
+    }
+
+    pub fn limit_to_full_hd(&self) {
+        let mut state = self.0.lock();
+        state.ceiling = Quality::FullHd30;
+        if !PROFILES[1..].contains(&state.profile) {
+            state.profile = PROFILES[1];
+        }
+    }
     pub fn status(&self) -> Status {
         self.0.lock().status.clone()
     }
@@ -150,9 +161,12 @@ impl Control {
     }
 
     pub fn preserve_profile(&self, previous: &Self) {
-        let profile = previous.profile();
+        let (ceiling, profile) = {
+            let state = previous.0.lock();
+            (state.ceiling, state.profile)
+        };
         let mut state = self.0.lock();
-        if profiles(state.ceiling).contains(&profile) {
+        if state.ceiling == ceiling {
             state.profile = profile;
         }
     }
@@ -161,7 +175,11 @@ impl Control {
         let mut state = self.0.lock();
         state.status.sent_fps = sample.map(|s| s.sent_fps);
         state.status.bitrate = sample.map(|s| s.bitrate);
-        if let Some((profile, reason)) = changed {
+        // An outgoing sender's worker can finish a stats request while a
+        // smaller room budget is already in force.
+        if let Some((profile, reason)) = changed
+            && profiles(state.ceiling).contains(&profile)
+        {
             state.profile = profile;
             tracing::info!(
                 event = "quality_adapted",
@@ -189,13 +207,13 @@ struct Sample {
 
 #[derive(Default)]
 struct Sampler {
-    previous: Option<(Instant, OutboundRtpStats)>,
+    previous: Option<(Instant, OutboundRtpStats, u64)>,
     remote_report: Option<(String, u64, Instant)>,
 }
 
 impl Sampler {
     fn sample(&mut self, now: Instant, stats: &[RtcStats]) -> Option<Sample> {
-        let current = stats.iter().find_map(|stat| match stat {
+        let layers = stats.iter().filter_map(|stat| match stat {
             RtcStats::OutboundRtp(out)
                 if out.stream.kind == "video" && out.outbound.frame_width > 0 =>
             {
@@ -203,12 +221,24 @@ impl Sampler {
             }
             _ => None,
         });
+        // The SDK reports one counter set per RID in arbitrary order. Use the
+        // largest active layer for FPS, loss and encoder load, and account for
+        // all bytes (including the last counters of paused layers) in the HUD.
+        let total_bytes = layers.clone().map(|out| out.sent.bytes_sent).sum::<u64>();
+        let current = layers.max_by_key(|out| {
+            let video = &out.outbound;
+            (
+                video.active,
+                u64::from(video.frame_width) * u64::from(video.frame_height),
+                video.frame_width,
+            )
+        });
         let Some(current) = current else {
             self.previous = None;
             self.remote_report = None;
             return None;
         };
-        let previous = self.previous.replace((now, current.clone()))?;
+        let previous = self.previous.replace((now, current.clone(), total_bytes))?;
         let seconds = now.checked_duration_since(previous.0)?.as_secs_f64();
         if current.rtc.id != previous.1.rtc.id
             || !(0.25..=6.).contains(&seconds)
@@ -225,10 +255,7 @@ impl Sampler {
             .outbound
             .frames_sent
             .checked_sub(previous.1.outbound.frames_sent)?;
-        let bytes = current
-            .sent
-            .bytes_sent
-            .checked_sub(previous.1.sent.bytes_sent)?;
+        let bytes = total_bytes.checked_sub(previous.2)?;
         let encode = current.outbound.total_encode_time - previous.1.outbound.total_encode_time;
         if !encode.is_finite() || encode < 0. {
             return None;
@@ -486,7 +513,8 @@ mod tests {
             PROFILES[policy.level].width,
             PROFILES[policy.level].height,
         );
-        assert!(fit.0 <= 640 && fit.1 <= 360);
+        assert_eq!(fit, (740, 310));
+        assert!(fit.0 * fit.1 <= 640 * 360);
         assert!((fit.0 as f64 / fit.1 as f64 - 3440. / 1440.).abs() < 0.03);
     }
 
@@ -551,7 +579,12 @@ mod tests {
 
     #[test]
     fn every_selected_quality_adapts_and_recovers_only_up_to_its_ceiling() {
-        for quality in [Quality::FullHd30, Quality::Hd60, Quality::FullHd60] {
+        for quality in [
+            Quality::FullHd30,
+            Quality::Hd60,
+            Quality::FullHd60,
+            Quality::QuadHd30,
+        ] {
             let control = Control::new(quality);
             assert_eq!(
                 (control.profile().width, control.profile().height),
@@ -574,6 +607,31 @@ mod tests {
         let next = Control::new(Quality::FullHd60);
         next.preserve_profile(&original);
         assert_eq!(next.profile(), PROFILES[3]);
+    }
+
+    #[test]
+    fn quad_hd_steps_down_without_raising_cadence_or_evading_a_room_limit() {
+        let levels = profiles(Quality::QuadHd30);
+        assert_eq!(levels[1], PROFILES[1]);
+        assert!(levels.iter().all(|level| level.fps <= 30));
+        let control = Control::new(Quality::QuadHd30);
+        control.limit_to_full_hd();
+        assert_eq!(control.ceiling(), Quality::FullHd30);
+        control.observe(None, Some((levels[0], "late recovery")));
+        assert_eq!(control.profile(), PROFILES[1]);
+        let already_reduced = Control::new(Quality::QuadHd30);
+        already_reduced.observe(None, Some((PROFILES[3], "load")));
+        already_reduced.limit_to_full_hd();
+        assert_eq!(already_reduced.profile(), PROFILES[3]);
+    }
+
+    #[test]
+    fn a_new_ceiling_starts_with_the_requested_frame_rate() {
+        let original = Control::new(Quality::FullHd30);
+        let upgraded = Control::new(Quality::FullHd60);
+        upgraded.preserve_profile(&original);
+        assert_eq!(upgraded.ceiling(), Quality::FullHd60);
+        assert_eq!(upgraded.profile().fps, 60);
     }
 
     #[test]
@@ -605,6 +663,54 @@ mod tests {
             );
             if step > 0 {
                 assert_eq!(sample.unwrap().network_observed, step != 5);
+            }
+        }
+    }
+
+    #[test]
+    fn simulcast_uses_the_active_main_layer_and_counts_all_sent_bytes() {
+        let mut main = OutboundRtpStats::default();
+        main.stream.kind = "video".into();
+        main.outbound.active = true;
+        main.rtc.id = "main".into();
+        main.outbound.frame_width = 1920;
+        main.outbound.frame_height = 1080;
+        let mut low = main.clone();
+        low.rtc.id = "thumbnail".into();
+        low.outbound.frame_width = 640;
+        low.outbound.frame_height = 360;
+        let mut sampler = Sampler::default();
+        let start = Instant::now();
+        for step in 0..4 {
+            main.rtc.timestamp += 1;
+            low.rtc.timestamp += 1;
+            main.outbound.active = step < 2;
+            if main.outbound.active {
+                main.sent.bytes_sent += 1_000_000;
+                main.outbound.frames_sent += 120;
+            }
+            low.sent.bytes_sent += 100_000;
+            low.outbound.frames_sent += 20;
+            let mut stats = [
+                RtcStats::OutboundRtp(low.clone()),
+                RtcStats::OutboundRtp(main.clone()),
+            ];
+            if step % 2 == 1 {
+                stats.reverse();
+            }
+            let sample = sampler.sample(start + Duration::from_secs(step * 2), &stats);
+            match step {
+                0 | 2 => assert!(sample.is_none()), // new active layer, no delta yet
+                1 => {
+                    let sample = sample.unwrap();
+                    assert_eq!(sample.sent_fps, 60.);
+                    assert_eq!(sample.bitrate, 4_400_000);
+                }
+                _ => {
+                    let sample = sample.unwrap();
+                    assert_eq!(sample.sent_fps, 10.);
+                    assert_eq!(sample.bitrate, 400_000);
+                }
             }
         }
     }

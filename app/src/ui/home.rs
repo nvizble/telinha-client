@@ -11,14 +11,27 @@ impl Telinha {
             content = content.child(self.call_panel(cx));
         } else {
             content = content
-                .child(heading("Sua call do Discord vira a sessão"))
-                .child(div().text_size(px(16.)).line_height(px(25.)).text_color(rgb(MUTED))
-                    .child("Entre com o Discord uma vez. Depois é só entrar numa call: quem estiver nela e abrir a telinha cai na mesma sessão."))
-                .child(div().pt_6().flex().child(
-                    discord_button(if self.auth_busy { "Conectando sua conta…" } else { "Entrar com o Discord" })
-                        .when(self.auth_busy, |button| button.opacity(0.65).cursor_default())
+                .child(heading(tr!(home.title)))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .line_height(px(25.))
+                        .text_color(rgb(MUTED))
+                        .child(tr!(home.intro)),
+                )
+                .child(
+                    div().pt_6().flex().child(
+                        discord_button(if self.auth_busy {
+                            tr!(account.connecting)
+                        } else {
+                            tr!(home.discord_login)
+                        })
+                        .when(self.auth_busy, |button| {
+                            button.opacity(0.65).cursor_default()
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
-                ));
+                    ),
+                );
         }
         let footer = div()
             .h(px(112.))
@@ -38,7 +51,7 @@ impl Telinha {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("Entrar com código ou link"),
+                            .child(tr!(home.enter_code)),
                     )
                     .child(
                         div()
@@ -47,12 +60,12 @@ impl Telinha {
                             .gap_2()
                             .child(self.code_boxes(true, cx))
                             .child(
-                                quiet_button("paste", "Colar")
+                                quiet_button("paste", tr!(home.paste))
                                     .ml_2()
                                     .on_click(cx.listener(|this, _, _, cx| this.paste(cx))),
                             )
                             .child(
-                                button("join", "Entrar", false)
+                                button("join", tr!(home.join), false)
                                     .when(!can_join, |button| button.opacity(0.45).cursor_default())
                                     .when(can_join, |button| {
                                         button.on_click(cx.listener(|this, _, _, cx| this.join(cx)))
@@ -62,7 +75,7 @@ impl Telinha {
             )
             .child(div().flex_1())
             .child(
-                button("create", "Criar sessão", false)
+                button("create", tr!(home.create), false)
                     .when(self.auth_busy, |button| button.opacity(0.45))
                     .on_click(cx.listener(|this, _, _, cx| this.connect(RoomCode::generate(), cx))),
             );
@@ -99,18 +112,27 @@ impl Telinha {
 
     fn call_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let (title, subtitle) = if let Some(error) = &self.call_error {
-            ("Não encontramos sua call".to_owned(), error.clone())
+            (tr!(home.missing_call).to_owned(), error.clone())
         } else {
             match &self.call_status {
                 Some(CallStatus::InCall { call }) => (
                     format!("# {}", call.channel_name),
-                    format!("{} · sua sessão está pronta para abrir.", call.guild_name),
+                    tr!(home.ready, server = call.guild_name),
                 ),
-                Some(CallStatus::Multiple { .. }) => ("Escolha sua call".into(), "Você está em mais de um canal de voz. Escolha qual sessão quer abrir.".into()),
-                Some(CallStatus::Waiting) => ("Entre numa call do Discord".into(), "A sessão abre sozinha quando você entrar num canal de voz.".into()),
-                Some(CallStatus::Unavailable { reason: CallUnavailable::NotInstalled }) => ("Leve a telinha para sua call".into(), "Adicione a telinha ao seu servidor para encontrar seus amigos automaticamente.".into()),
-                Some(CallStatus::Unavailable { reason: CallUnavailable::Disabled }) => ("Sua tela, com seus amigos".into(), "A entrada pela call está indisponível. Você pode criar uma sessão ou entrar com um código.".into()),
-                _ => ("Procurando sua call".into(), "Estamos conectando ao Discord. Sua sessão aparece aqui em instantes.".into()),
+                Some(CallStatus::Multiple { .. }) => (
+                    tr!(home.choose_call).into(),
+                    tr!(home.multiple_calls).into(),
+                ),
+                Some(CallStatus::Waiting) => {
+                    (tr!(home.join_discord).into(), tr!(home.waiting).into())
+                }
+                Some(CallStatus::Unavailable {
+                    reason: CallUnavailable::NotInstalled,
+                }) => (tr!(home.invite_bot).into(), tr!(home.install_help).into()),
+                Some(CallStatus::Unavailable {
+                    reason: CallUnavailable::Disabled,
+                }) => (tr!(home.manual_title).into(), tr!(home.manual_help).into()),
+                _ => (tr!(home.searching).into(), tr!(home.search_help).into()),
             }
         };
         let mut content = div().flex().flex_col().gap_5().child(heading(title)).child(
@@ -135,14 +157,14 @@ impl Telinha {
                                 .ml_1()
                                 .text_sm()
                                 .text_color(rgb(MUTED))
-                                .child(format!("{} na call", call.participants.len())),
+                                .child(tr!(home.call_count, count = call.participants.len())),
                         ),
                     )
                     .child(
                         div().flex().child(
                             button_with_icon(
                                 "join-found-call",
-                                "Entrar na call",
+                                tr!(home.join_call),
                                 "icons/arrow.svg",
                                 true,
                             )
@@ -194,18 +216,18 @@ impl Telinha {
                     )
                     .child(div().text_sm().text_color(rgb(MUTED)).child(
                         if self.auto_join.enabled {
-                            "Entrada automática ativada"
+                            tr!(home.auto_on)
                         } else {
-                            "Entrada automática pausada"
+                            tr!(home.auto_off)
                         },
                     ))
                     .child(
                         quiet_button(
                             "auto-join-toggle",
                             if self.auto_join.enabled {
-                                "Pausar"
+                                tr!(home.pause)
                             } else {
-                                "Retomar"
+                                tr!(home.resume)
                             },
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -233,10 +255,10 @@ impl Telinha {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("A telinha precisa estar no servidor da sua call."),
+                            .child(tr!(home.server_required)),
                     )
                     .child(
-                        quiet_button("install-discord-bot", "Adicionar a um servidor")
+                        quiet_button("install-discord-bot", tr!(home.add_to_server))
                             .px_0()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.open_url(&this.backend.account.invite_url)

@@ -27,10 +27,7 @@ pub(super) fn enumerate(
             Err(error) => eprintln!("telinha webcam: consulta {pixel} falhou: {error}"),
         }
     }
-    ensure!(
-        queried,
-        "Não deu para consultar os formatos da webcam. Confira a conexão e o driver."
-    );
+    ensure!(queried, tr!(camera.formats_failed));
     Ok(formats)
 }
 
@@ -83,19 +80,14 @@ pub(super) fn try_candidates<T>(
     choices: &[CameraFormat],
     mut attempt: impl FnMut(CameraFormat) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    ensure!(
-        !choices.is_empty(),
-        "Não foi encontrado um formato de vídeo compatível. Atualize o driver da webcam e tente novamente."
-    );
+    ensure!(!choices.is_empty(), tr!(camera.unsupported_format));
     for &format in choices {
         match attempt(format) {
             Ok(value) => return Ok(value),
             Err(error) => eprintln!("telinha webcam: modo {format} recusado: {error:#}"),
         }
     }
-    anyhow::bail!(
-        "A webcam não iniciou em nenhum dos modos disponíveis. Feche outros aplicativos que usam a câmera e tente novamente."
-    )
+    anyhow::bail!(tr!(camera.all_modes_failed))
 }
 
 #[cfg(test)]

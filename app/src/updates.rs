@@ -50,7 +50,7 @@ async fn read_manifest(mut response: reqwest::Response) -> anyhow::Result<Vec<u8
     while let Some(chunk) = response.chunk().await? {
         ensure!(
             bytes.len() + chunk.len() <= updates::MAX_MANIFEST,
-            "Manifesto grande demais."
+            tr!(updates.manifest_too_large)
         );
         bytes.extend_from_slice(&chunk);
     }
@@ -75,7 +75,7 @@ async fn check(status: &Status) -> anyhow::Result<()> {
         return Ok(());
     }
     let root = PathBuf::from(
-        std::env::var_os("LOCALAPPDATA").context("Pasta local de atualizações indisponível.")?,
+        std::env::var_os("LOCALAPPDATA").context(tr!(updates.directory_unavailable))?,
     )
     .join("telinha")
     .join("updates");
@@ -109,15 +109,12 @@ async fn check(status: &Status) -> anyhow::Result<()> {
         cleanup = RemoveFile(temporary.clone());
         let mut response = client.get(&release.url).send().await?.error_for_status()?;
         if let Some(length) = response.content_length() {
-            ensure!(length == release.size, "Tamanho inesperado na atualização.");
+            ensure!(length == release.size, tr!(updates.wrong_size));
         }
         let mut received = 0;
         while let Some(chunk) = response.chunk().await? {
             received += chunk.len() as u64;
-            ensure!(
-                received <= release.size,
-                "Download excedeu o tamanho assinado."
-            );
+            ensure!(received <= release.size, tr!(updates.download_overflow));
             file.write_all(&chunk).await?;
             *status.lock() = State::Downloading {
                 version: release.version.clone(),
@@ -126,7 +123,7 @@ async fn check(status: &Status) -> anyhow::Result<()> {
         }
         file.sync_all().await?;
         drop(file);
-        ensure!(received == release.size, "Download incompleto.");
+        ensure!(received == release.size, tr!(updates.incomplete));
         let candidate = temporary.clone();
         let expected = release.clone();
         tokio::task::spawn_blocking(move || updates::verify_file(&candidate, &expected)).await??;
@@ -177,7 +174,7 @@ pub fn launch(prepared: &Prepared) -> anyhow::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = prepared;
-        anyhow::bail!("A atualização automática está disponível no Windows.");
+        anyhow::bail!(tr!(updates.windows_only));
     }
     #[cfg(target_os = "windows")]
     {
@@ -186,17 +183,17 @@ pub fn launch(prepared: &Prepared) -> anyhow::Result<()> {
         let directory = prepared
             .executable
             .parent()
-            .context("Atualização sem pasta.")?;
+            .context(tr!(updates.missing_directory))?;
         let manifest = directory.join("manifest.json");
         ensure!(
             std::fs::metadata(&manifest)?.len() <= updates::MAX_MANIFEST as u64,
-            "Manifesto inválido."
+            tr!(updates.invalid_manifest)
         );
         let release = updates::verify(&std::fs::read(manifest)?)?;
         ensure!(
             release.version == prepared.version
                 && updates::newer(&release.version, env!("CARGO_PKG_VERSION"))?,
-            "Versão de atualização inválida."
+            tr!(updates.invalid_version)
         );
         // Recheck immediately before executing the downloaded helper.
         updates::verify_file(&prepared.executable, &release)?;
@@ -213,7 +210,7 @@ pub fn launch(prepared: &Prepared) -> anyhow::Result<()> {
             .arg(&plan)
             .creation_flags(0x08000000)
             .spawn()
-            .context("Não deu pra abrir o atualizador. Tente novamente.")?;
+            .context(tr!(updates.worker_failed))?;
         Ok(())
     }
 }
@@ -223,18 +220,18 @@ fn replace(candidate: &Path, target: &Path, release: &Release) -> anyhow::Result
     updates::verify_file(candidate, release)?;
     ensure!(
         target.is_absolute() && target.is_file() && candidate != target,
-        "Destino de atualização inválido."
+        tr!(updates.invalid_destination)
     );
-    let directory = target.parent().context("Destino sem pasta.")?;
+    let directory = target.parent().context(tr!(updates.missing_parent))?;
     let temporary = directory.join(format!(".telinha-{}-new.exe", std::process::id()));
     let backup = directory.join(format!(".telinha-{}-previous.exe", std::process::id()));
-    ensure!(!backup.exists(), "Já existe uma atualização em andamento.");
+    ensure!(!backup.exists(), tr!(updates.busy));
     let cleanup;
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
-        .context("Sem permissão para atualizar nesta pasta. Baixe a nova versão pelo site.")?;
+        .context(tr!(updates.permission_denied))?;
     cleanup = RemoveFile(temporary.clone());
     std::io::copy(&mut std::fs::File::open(candidate)?, &mut output)?;
     output.sync_all()?;
@@ -256,8 +253,7 @@ fn rename_retry(from: &Path, to: &Path) -> anyhow::Result<()> {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(error) if attempt == 49 => {
-                return Err(error)
-                    .context("O executável está em uso ou a pasta não permite atualização.");
+                return Err(error).context(tr!(updates.in_use));
             }
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
@@ -267,7 +263,7 @@ fn rename_retry(from: &Path, to: &Path) -> anyhow::Result<()> {
 
 pub fn worker_main() -> anyhow::Result<()> {
     #[cfg(not(target_os = "windows"))]
-    anyhow::bail!("Atualizador disponível apenas no Windows.");
+    anyhow::bail!(tr!(updates.worker_windows_only));
     #[cfg(target_os = "windows")]
     {
         use std::process::Command;
@@ -276,42 +272,39 @@ pub fn worker_main() -> anyhow::Result<()> {
             System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         };
         let candidate = std::env::current_exe()?.canonicalize()?;
-        let directory = candidate.parent().context("Atualização sem pasta.")?;
+        let directory = candidate.parent().context(tr!(updates.missing_directory))?;
         let plan_path = PathBuf::from(
             std::env::args_os()
                 .nth(2)
-                .context("Atualização sem instruções.")?,
+                .context(tr!(updates.missing_plan))?,
         )
         .canonicalize()?;
         ensure!(
             plan_path.parent() == Some(directory),
-            "Instruções fora da pasta da atualização."
+            tr!(updates.outside_directory)
         );
         ensure!(
             std::fs::metadata(&plan_path)?.len() <= 8192,
-            "Instruções inválidas."
+            tr!(updates.invalid_plan)
         );
         let plan: Install = serde_json::from_slice(&std::fs::read(&plan_path)?)?;
         let result = (|| -> anyhow::Result<()> {
             let manifest = directory.join("manifest.json");
             ensure!(
                 std::fs::metadata(&manifest)?.len() <= updates::MAX_MANIFEST as u64,
-                "Manifesto inválido."
+                tr!(updates.invalid_manifest)
             );
             let release = updates::verify(&std::fs::read(manifest)?)?;
             ensure!(
                 release.version == env!("CARGO_PKG_VERSION"),
-                "O executável não corresponde à versão assinada."
+                tr!(updates.signature_mismatch)
             );
             updates::verify_file(&candidate, &release)?;
             match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, plan.parent_pid) } {
                 Ok(handle) => {
                     let status = unsafe { WaitForSingleObject(handle, 30_000) };
                     let _ = unsafe { CloseHandle(handle) };
-                    ensure!(
-                        status == WAIT_OBJECT_0,
-                        "O Telinha não encerrou a tempo de atualizar."
-                    );
+                    ensure!(status == WAIT_OBJECT_0, tr!(updates.shutdown_timeout));
                 }
                 Err(error)
                     if error.code()
@@ -326,7 +319,7 @@ pub fn worker_main() -> anyhow::Result<()> {
                 Err(error) => {
                     let _ = std::fs::remove_file(&plan.target);
                     let _ = rename_retry(&backup, &plan.target);
-                    return Err(error).context("Não foi possível reabrir o app atualizado.");
+                    return Err(error).context(tr!(updates.restart_failed));
                 }
             }
             Ok(())
@@ -335,10 +328,7 @@ pub fn worker_main() -> anyhow::Result<()> {
         if result.is_err() {
             // Reopen the intact old app, without rerunning the installer.
             let _ = Command::new(&plan.target)
-                .env(
-                    "TELINHA_UPDATE_ERROR",
-                    "Não foi possível concluir a atualização. Tente novamente ou baixe pelo site.",
-                )
+                .env("TELINHA_UPDATE_ERROR", tr!(updates.failed))
                 .spawn();
         }
         result

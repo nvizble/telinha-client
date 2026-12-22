@@ -1,6 +1,6 @@
 # Telinha — cliente desktop
 
-Cliente nativo de compartilhamento de tela e webcam para Windows e macOS,
+Cliente nativo de compartilhamento de tela e webcam para Windows, macOS e Linux (experimental),
 feito em Rust com GPUI e LiveKit. Várias pessoas podem transmitir ao mesmo
 tempo; a conversa por voz continua no Discord.
 
@@ -71,8 +71,9 @@ clang 21 ou posterior, exigido pelo SDK WebRTC. O Ubuntu 24.04 traz uma versão
 mais antiga; use o repositório oficial do LLVM:
 
 ```sh
-sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/keyrings/apt.llvm.org.asc
+echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm.list
 sudo apt-get update
 sudo apt-get install build-essential pkg-config clang-21 libclang-21-dev \
   libglib2.0-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev
@@ -88,7 +89,8 @@ cargo build --locked --release -p telinha
 ./target/release/telinha
 ```
 
-O suporte cobre Wayland e X11. O compartilhamento envia somente vídeo, sem áudio.
+No Wayland, escolha a fonte pelo portal do sistema. No X11, o app lista janelas e
+telas sem prévias. O compartilhamento envia somente vídeo, sem áudio.
 Ainda não há pacote, registro do protocolo `telinha://` nem atualização automática.
 
 No primeiro build, o Cargo baixa dependências e o SDK nativo WebRTC. Reserve
@@ -115,6 +117,28 @@ executado pelo script de build. Esse teste usa imagens sintéticas, sem acessar
 a webcam, a tela ou o microfone. Os workflows públicos verificam builds e testes
 nas três plataformas; não contêm credenciais de produção ou de assinatura.
 
+Quem tem uma API de teste compatível e um servidor LiveKit locais pode verificar
+as camadas de vídeo e a troca de qualidade com mídia sintética. O segundo teste
+usa cinco conexões e exige que a API e o LiveKit estejam em loopback.
+
+```sh
+export TELINHA_SERVER_URL=http://127.0.0.1:3010
+cargo run --locked -p telinha -- --media-smoke
+cargo test --locked -p telinha switching_quality_and_fifth_connection -- --ignored --nocapture
+```
+
+## Textos do aplicativo
+
+Os textos da interface e os erros do cliente ficam em
+[`app/locales/pt-BR.json`](app/locales/pt-BR.json). Português do Brasil é o
+único idioma. O build incorpora os textos ao executável. Para revisar uma
+mensagem, edite o JSON, mantenha os nomes entre chaves e recompile.
+
+No código, `tr!(picker.title)` retorna um texto fixo e
+`tr!(people.count, count = n)` preenche o campo `{count}`. O compilador
+confere as chaves e os argumentos usados. As regras de singular, plural e
+contagem zero ficam em [`app/src/locale.rs`](app/src/locale.rs).
+
 ## Serviço e dados
 
 Tela, webcam e áudio usam E2EE AES-GCM do LiveKit. Chaves são geradas nos dispositivos e trocadas automaticamente em envelopes ECDH P-256/HKDF/AES-GCM. O relay não recebe chaves de mídia em claro; não há fallback sem criptografia. Entrada automática e links públicos continuam funcionando: participantes admitidos recebem as chaves e podem gravar a mídia.
@@ -123,9 +147,31 @@ Falhas transitórias no relay têm novas tentativas limitadas pelo prazo de reno
 
 A autenticação das chaves e a lista de membros dependem da API de admissão. Não há verificação fora de banda; um servidor de admissão malicioso poderia substituir chaves ou admitir participantes. E2EE não oculta metadados nem protege dispositivos comprometidos. `shared/testdata/e2ee-v1.json` contém apenas chaves artificiais públicas para teste.
 
-**Trocar tela** preserva a sessão e a webcam. No Windows, compartilhar um monitor pede a fonte de áudio explicitamente; Discord e Telinha não são fontes permitidas. Se o Discord estiver em uma aba, escolha o jogo como fonte: captura por processo não separa abas de navegador.
+**Trocar tela** preserva a sessão e a webcam. Se a qualidade máxima ou as
+dimensões mudarem, o app publica uma nova faixa de vídeo com os limites
+escolhidos e recalcula a escala da miniatura. No Windows,
+compartilhar um monitor pede a fonte de áudio explicitamente. Discord e Telinha
+ficam de fora. Se o Discord estiver em uma aba, escolha o jogo como fonte.
+A captura por processo não separa abas de navegador.
 
-A qualidade da tela se adapta em segundo plano. 1080p60, 1080p30 e 720p60 são limites máximos, sem modo Automático selecionável. O app reduz cadência e dimensões quando há sobrecarga ou limitação de rede, preserva a proporção ultrawide e recupera a qualidade gradualmente. O bitrate continua sendo controlado pelo WebRTC. As mudanças conservam a mesma faixa cifrada; adaptação independente por espectador e da webcam ainda não estão implementadas.
+**Qualidade máxima** define o limite da transmissão. O padrão é 1080p a 30 fps.
+O WebRTC controla o bitrate. Sob carga ou limitação de rede, o app reduz os
+quadros por segundo e a resolução na mesma faixa cifrada e recupera a qualidade
+gradualmente. Para telas ultrawide, o limite considera o total de pixels.
+Em 1080p, uma tela de 3440×1440 fica em cerca de 2224×930 e uma de 5120×1440
+em 2714×762. O encoder pode arredondar essas dimensões.
+
+| Qualidade | Limite de vídeo da camada principal |
+| --- | --- |
+| 720p a 60 fps | 3 Mb/s |
+| 1080p a 30 fps | 4 Mb/s |
+| 1080p a 60 fps | 6 Mb/s |
+| 1440p a 30 fps | 7,6 Mb/s com miniatura ou 8 Mb/s sem ela |
+
+A opção de 1440p fica disponível em salas de até quatro conexões, incluindo quem transmite.
+Dois dispositivos da mesma pessoa contam separadamente. Se entrar uma quinta
+conexão, a tela passa para 1080p a 30 fps. Para voltar a 1440p depois que a
+sala diminuir, selecione a opção em **Trocar tela**.
 
 No Windows, **Desktop** mistura o áudio dos aplicativos com sessões de saída, incluindo programas abertos depois de começar a transmissão. Discord nativo, suas variantes e Telinha ficam excluídos; árvores sobrepostas não duplicam o volume. Não captura microfone, sons de sistema sem processo associado ou aplicativos protegidos/inacessíveis, nem faz fallback para áudio global sem filtros. Discord em uma aba não pode ser separado do mesmo navegador: use **Outro app** e escolha o jogo. **Da janela**, **Outro app** e **Sem áudio** continuam disponíveis. O Mac mantém captura de vídeo e reprodução de áudio recebido.
 
@@ -176,6 +222,17 @@ momento, não estamos solicitando contribuições de código sob uma licença ab
 
 ## Galeria, destaque e call
 
-Galeria reúne telas e webcams; clique em um vídeo para destacá-lo e use ampliar para tela cheia. A própria tela aparece sem áudio. O áudio remoto segue apenas a transmissão escolhida; destacar uma webcam mantém essa escolha. Miniaturas limitam dimensão e cadência, sem filas de quadros. A seleção por participante sobrevive a republicações e reconexões.
+**Galeria** reúne telas e webcams. Clique em um vídeo para destacá-lo e use
+ampliar para tela cheia. A própria tela aparece sem áudio. O áudio remoto segue
+apenas a transmissão escolhida. Destacar uma webcam mantém essa escolha.
+A seleção por participante sobrevive a republicações e reconexões.
+
+O cliente assina até quatro vídeos visíveis. Em fontes maiores com VP8 ou
+H.264, o simulcast oferece uma camada adicional de até 0,4 Mb/s por vídeo.
+A galeria e a barra lateral pedem essa camada leve, com até 640×360 a 10 fps
+para telas e 640×480 a 15 fps para webcams. O destaque pede a melhor qualidade
+disponível. Fontes pequenas e os codecs experimentais VP9 e AV1 usam uma
+camada só. Com suporte a dynacast no servidor LiveKit, o emissor pode pausar
+as camadas sem espectadores.
 
 Sair de uma call do Discord encerra a sessão vinculada, tela e webcam, mesmo durante captura ou conexão. A entrada automática pode acompanhar a nova call. Falhas temporárias de descoberta não contam como saída confirmada. Sessões abertas manualmente por link/código continuam independentes.

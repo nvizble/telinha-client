@@ -15,7 +15,7 @@ impl Telinha {
         let (id, _) = self.camera_publishing.as_ref()?;
         Some(RemoteStream {
             id: id.clone(),
-            title: "Você".into(),
+            title: tr!(common.you).into(),
             participant: OWN_CAMERA.into(),
             avatar_url: self.account.as_ref().map(|a| a.avatar_url.clone()),
             kind: VideoKind::Camera,
@@ -244,7 +244,7 @@ impl Telinha {
                             .bg(gpui::rgba(0x17181ACC))
                             .child(icon("icons/camera.svg", 12., if own { LIVE } else { FG }))
                             .child(div().min_w_0().truncate().text_xs().child(if own {
-                                "Você".to_owned()
+                                tr!(common.you).to_owned()
                             } else {
                                 name.to_owned()
                             })),
@@ -290,7 +290,7 @@ impl Telinha {
         if let Some((id, _)) = &self.camera_publishing {
             tiles.push(self.camera_tile(
                 id,
-                "Você",
+                tr!(common.you),
                 self.account.as_ref().map(|a| a.avatar_url.as_str()),
                 true,
                 height,
@@ -321,7 +321,7 @@ impl Telinha {
                     .bg(rgb(SUNK))
                     .text_color(rgb(MUTED))
                     .whitespace_normal()
-                    .child("Procurando webcams… Se o sistema pedir, permita o acesso à câmera."),
+                    .child(tr!(cameras.loading)),
             );
         } else if let Some(message) = &self.camera_error {
             list = list.child(
@@ -341,7 +341,7 @@ impl Telinha {
                     .bg(rgb(SUNK))
                     .text_color(rgb(MUTED))
                     .whitespace_normal()
-                    .child("Nenhuma webcam encontrada. Conecte uma câmera e atualize a lista."),
+                    .child(tr!(cameras.empty)),
             );
         }
         for (index, device) in self.camera_devices.iter().enumerate() {
@@ -383,27 +383,106 @@ impl Telinha {
                     })),
             );
         }
-        div().flex_1().min_h_0().px_6().pb_5().flex().flex_col().items_center()
-            .child(div().w_full().max_w(px(640.)).min_h_0().flex_1().flex().flex_col().gap_5()
-                .child(div().flex().items_center().gap_4()
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
-                        .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Qual webcam você quer ligar?"))
-                        .child(div().text_sm().text_color(rgb(MUTED)).whitespace_normal().child("Sua câmera aparece junto da tela. A voz continua na call do Discord.")))
-                    .child(button_with_icon("refresh-cameras", "Atualizar", "icons/refresh.svg", false)
-                        .when(self.camera_loading || self.camera_starting, |button| button.opacity(0.4))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.camera_loading && !this.camera_starting { this.choose_camera(cx); }
-                        }))))
-                .child(list)
-                .child(div().flex().items_center().gap_3().flex_shrink_0()
-                    .child(div().flex_1().min_w_0().text_xs().line_height(px(18.)).whitespace_normal().text_color(rgb(MUTED))
-                        .child("Ao ligar, todos na sessão podem ver você. Você pode desligar a webcam a qualquer momento."))
-                    .child(quiet_button("cancel-camera", "Cancelar").on_click(cx.listener(|this, _, _, cx| {
-                        this.stop_camera(cx);
-                    })))
-                    .child(button_with_icon("start-camera", if self.camera_starting { "Ligando…" } else { "Ligar webcam" }, "icons/camera.svg", true)
-                        .when(!can_start, |button| button.opacity(0.45))
-                        .on_click(cx.listener(|this, _, _, cx| this.start_camera(cx))))))
+        div()
+            .flex_1()
+            .min_h_0()
+            .px_6()
+            .pb_5()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(640.))
+                    .min_h_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(24.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(tr!(cameras.title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(MUTED))
+                                            .whitespace_normal()
+                                            .child(tr!(cameras.description)),
+                                    ),
+                            )
+                            .child(
+                                button_with_icon(
+                                    "refresh-cameras",
+                                    tr!(common.refresh),
+                                    "icons/refresh.svg",
+                                    false,
+                                )
+                                .when(self.camera_loading || self.camera_starting, |button| {
+                                    button.opacity(0.4)
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if !this.camera_loading && !this.camera_starting {
+                                            this.choose_camera(cx);
+                                        }
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .line_height(px(18.))
+                                    .whitespace_normal()
+                                    .text_color(rgb(MUTED))
+                                    .child(tr!(cameras.visibility)),
+                            )
+                            .child(quiet_button("cancel-camera", tr!(common.cancel)).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.stop_camera(cx);
+                                }),
+                            ))
+                            .child(
+                                button_with_icon(
+                                    "start-camera",
+                                    if self.camera_starting {
+                                        tr!(cameras.starting)
+                                    } else {
+                                        tr!(cameras.start)
+                                    },
+                                    "icons/camera.svg",
+                                    true,
+                                )
+                                .when(!can_start, |button| button.opacity(0.45))
+                                .on_click(cx.listener(|this, _, _, cx| this.start_camera(cx))),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 }

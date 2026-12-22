@@ -38,7 +38,7 @@ impl Telinha {
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child("Sessão por link"),
+                        .child(tr!(stage.link_session)),
                 );
         }
         div()
@@ -62,9 +62,9 @@ impl Telinha {
                 button_with_icon(
                     "invite",
                     if compact {
-                        "Convidar"
+                        tr!(stage.invite)
                     } else {
-                        "Convidar por link"
+                        tr!(stage.invite_link)
                     },
                     "icons/link.svg",
                     false,
@@ -107,11 +107,11 @@ impl Telinha {
                 well = well.child(empty_state(
                     "icons/camera.svg",
                     if self.camera_focus.track().is_some() {
-                        "Recebendo a webcam"
+                        tr!(stage.receiving_camera)
                     } else {
-                        "A webcam foi interrompida"
+                        tr!(stage.camera_interrupted)
                     },
-                    "Escolha outra webcam ou transmissão para assistir.",
+                    tr!(stage.choose_other),
                 ));
             }
             if !self.fullscreen || self.ghost_visible {
@@ -184,7 +184,7 @@ impl Telinha {
                             .gap_2()
                             .text_sm()
                             .child(icon("icons/mute.svg", 15., MUTED))
-                            .child("Você · prévia sem áudio"),
+                            .child(tr!(stage.silent_preview)),
                     );
                 } else if self.ghost_visible {
                     let opacity = 0.22
@@ -196,7 +196,7 @@ impl Telinha {
                         .as_ref()
                         .map(|a| a.display_name.clone())
                         .or_else(|| self.guest_name.clone())
-                        .unwrap_or_else(|| "Você".into());
+                        .unwrap_or_else(|| tr!(common.you).into());
                     well = well.child(
                         div()
                             .absolute()
@@ -297,74 +297,77 @@ impl Telinha {
         } else if self.local_preview {
             well = well.child(empty_state(
                 "icons/eye.svg",
-                "Preparando sua prévia",
-                "Vídeo local, sem reprodução de áudio.",
+                tr!(stage.preparing_preview),
+                tr!(stage.local_only),
             ));
         } else if self.stream_selection.stopped() && !self.streams.is_empty() {
             well = well.child(empty_state(
                 "icons/monitor.svg",
-                "Escolha uma transmissão",
-                "Você continua na sessão. Clique em uma tela para voltar a assistir.",
+                tr!(stage.choose_stream),
+                tr!(stage.resume_hint),
             ));
         } else if !self.streams.is_empty() {
             let waiting = self.stream_selection.track().is_none() && !self.reconnecting;
             well = well.child(empty_state(
                 "icons/monitor.svg",
                 if waiting {
-                    "A transmissão foi interrompida"
+                    tr!(stage.stream_interrupted)
                 } else {
-                    "Recebendo a transmissão"
+                    tr!(stage.receiving_stream)
                 },
                 if waiting && self.fullscreen {
-                    "Pressione Esc para escolher outra transmissão."
+                    tr!(stage.escape_hint)
                 } else if waiting {
-                    "Ela volta aqui quando estiver disponível. Você também pode escolher outra."
+                    tr!(stage.interrupted_hint)
                 } else {
-                    "O vídeo aparece aqui em instantes."
+                    tr!(stage.receiving_hint)
                 },
             ));
         } else if let Some(name) = &self.publishing {
-            well =
-                well.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_5()
-                        .p_8()
-                        .max_w(px(600.))
-                        .child(
-                            div()
-                                .size(px(64.))
-                                .rounded(px(16.))
-                                .bg(gpui::rgba(0xF0443A14))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("icons/share.svg", 30., LIVE)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(24.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Sua tela está no ar"),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .text_center()
-                                .max_w(px(480.))
-                                .child(name.clone()),
-                        )
-                        .child(div().text_sm().text_color(rgb(MUTED)).text_center().child(
-                            "Você também pode assistir às transmissões dos seus amigos aqui.",
-                        )),
-                );
+            well = well.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_5()
+                    .p_8()
+                    .max_w(px(600.))
+                    .child(
+                        div()
+                            .size(px(64.))
+                            .rounded(px(16.))
+                            .bg(gpui::rgba(0xF0443A14))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("icons/share.svg", 30., LIVE)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr!(stage.live)),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .text_center()
+                            .max_w(px(480.))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .text_center()
+                            .child(tr!(stage.watch_friends)),
+                    ),
+            );
         } else if self.auto_join.active.is_some() || self.participants.len() > 1 {
             well = well.child(empty_state(
                 "icons/monitor.svg",
-                "Ninguém está transmitindo",
-                "Compartilhe sua tela ou espere alguém começar.",
+                tr!(gallery.empty),
+                tr!(stage.share_prompt),
             ));
         } else {
             let mut empty = div()
@@ -388,13 +391,9 @@ impl Telinha {
                     div()
                         .text_size(px(24.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Sua sessão está pronta"),
+                        .child(tr!(stage.ready)),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(MUTED))
-                        .child("Mande o link para quem vai assistir com você."),
-                );
+                .child(div().text_color(rgb(MUTED)).child(tr!(stage.share_link)));
             if let Some(room) = &self.room {
                 empty = empty
                     .child(
@@ -418,7 +417,7 @@ impl Telinha {
                             .child(
                                 button_with_icon(
                                     "copy-link",
-                                    "Copiar link",
+                                    tr!(stage.copy_link),
                                     "icons/copy.svg",
                                     true,
                                 )
@@ -435,11 +434,11 @@ impl Telinha {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(MUTED))
-                                    .child("Ou use o código"),
+                                    .child(tr!(stage.use_code)),
                             )
                             .child(div().font_family(mono()).text_sm().child(room.grouped()))
                             .child(
-                                quiet_button("copy-code", "Copiar")
+                                quiet_button("copy-code", tr!(stage.copy))
                                     .on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))),
                             ),
                     );
@@ -501,7 +500,7 @@ impl Telinha {
                             .py_2()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child(format!("Transmissões · {}", self.streams.len())),
+                            .child(tr!(stage.streams, count = self.streams.len())),
                     )
                 });
             for stream in self.streams.iter().filter(|_| !self.fullscreen) {
@@ -550,9 +549,9 @@ impl Telinha {
                                 .text_color(rgb(MUTED))
                                 .child(div().size(px(5.)).rounded_full().bg(rgb(LIVE)))
                                 .child(if active {
-                                    "Assistindo agora"
+                                    tr!(stage.watching)
                                 } else {
-                                    "Clique para assistir"
+                                    tr!(stage.watch)
                                 }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -569,7 +568,7 @@ impl Telinha {
                             .py_2()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child(format!("Webcams · {camera_count}")),
+                            .child(tr!(stage.cameras, camera_count = camera_count)),
                     )
                     .children(self.camera_tiles(150., cx));
             }
@@ -671,7 +670,11 @@ impl Telinha {
                 .child(
                     button_with_icon(
                         "view-layout",
-                        if self.gallery { "Destaque" } else { "Galeria" },
+                        if self.gallery {
+                            tr!(stage.spotlight)
+                        } else {
+                            tr!(stage.gallery)
+                        },
                         if self.gallery {
                             "icons/monitor.svg"
                         } else {
@@ -725,9 +728,9 @@ impl Telinha {
                         if compact {
                             ""
                         } else if self.fullscreen {
-                            "Reduzir"
+                            tr!(stage.reduce)
                         } else {
-                            "Tela cheia"
+                            tr!(stage.fullscreen)
                         },
                         if self.fullscreen {
                             "icons/restore.svg"
@@ -754,17 +757,17 @@ impl Telinha {
             let measured = self.quality_status.as_ref();
             let fps = measured
                 .and_then(|s| s.sent_fps)
-                .map(|fps| format!("{fps:.0} fps"))
-                .unwrap_or_else(|| format!("{} fps", self.fps));
+                .map(|fps| tr!(stage.measured_fps, fps = fps))
+                .unwrap_or_else(|| tr!(stage.captured_fps, fps = self.fps));
             let detail = measured
                 .filter(|s| s.width > 0)
                 .map(|s| {
                     if !compact && let Some(bitrate) = s.bitrate {
-                        format!(
-                            "{}×{} · {:.1} Mb/s",
-                            s.width,
-                            s.height,
-                            bitrate as f64 / 1_000_000.
+                        tr!(
+                            stage.bitrate,
+                            width = s.width,
+                            height = s.height,
+                            mbps = bitrate as f64 / 1_000_000.
                         )
                     } else {
                         format!("{}×{}", s.width, s.height)
@@ -784,7 +787,7 @@ impl Telinha {
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Tudo pronto para compartilhar"),
+                    .child(tr!(stage.ready_to_share)),
             );
         }
         row = row.child(div().flex_1());
@@ -793,9 +796,9 @@ impl Telinha {
                 button_with_icon(
                     "local-preview",
                     if self.local_preview {
-                        "Ocultar prévia"
+                        tr!(stage.hide_preview)
                     } else {
-                        "Ver minha tela"
+                        tr!(stage.show_preview)
                     },
                     "icons/eye.svg",
                     false,
@@ -816,11 +819,11 @@ impl Telinha {
                 if narrow {
                     ""
                 } else if self.camera_starting {
-                    "Cancelar webcam"
+                    tr!(stage.cancel_camera)
                 } else if camera_on {
-                    "Desligar webcam"
+                    tr!(stage.stop_camera)
                 } else {
-                    "Ligar webcam"
+                    tr!(cameras.start)
                 },
                 if camera_on {
                     "icons/camera-off.svg"
@@ -846,9 +849,9 @@ impl Telinha {
                         if narrow {
                             ""
                         } else if compact {
-                            "Trocar"
+                            tr!(stage.switch_short)
                         } else {
-                            "Trocar tela"
+                            tr!(picker.switch)
                         },
                         "icons/refresh.svg",
                         false,
@@ -859,9 +862,9 @@ impl Telinha {
                     button_with_colored_icon(
                         "stop",
                         if compact {
-                            "Parar tela"
+                            tr!(stage.stop_short)
                         } else {
-                            "Parar de transmitir"
+                            tr!(stage.stop)
                         },
                         "icons/stop.svg",
                         false,
@@ -875,12 +878,12 @@ impl Telinha {
                 );
         } else {
             row = row.child(
-                button_with_icon("share", "Compartilhar tela", "icons/share.svg", true)
+                button_with_icon("share", tr!(stage.share), "icons/share.svg", true)
                     .on_click(cx.listener(|this, _, _, cx| this.choose_source(cx))),
             );
         }
         row.child(
-            quiet_button("leave", "Sair")
+            quiet_button("leave", tr!(stage.leave))
                 .on_click(cx.listener(|this, _, window, cx| this.leave(window, cx))),
         )
         .into_any_element()

@@ -54,10 +54,10 @@ impl Telinha {
             self.start_room(code, None, cx);
             return;
         }
-        let name = match telinha_shared::normalize_guest_name(&prompt.input.text) {
+        let name = match crate::locale::guest_name(&prompt.input.text) {
             Ok(name) => name,
             Err(error) => {
-                prompt.error = Some(error.into());
+                prompt.error = Some(error);
                 cx.notify();
                 return;
             }
@@ -67,7 +67,7 @@ impl Telinha {
         let saved = crate::guest::save_name(&name).is_ok();
         self.start_room(code, Some(name), cx);
         if !saved {
-            self.toast("Não foi possível lembrar seu nome neste computador.".into());
+            self.toast(tr!(guest.save_failed).into());
         }
     }
 
@@ -101,9 +101,7 @@ impl Telinha {
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         if !prompt.input.replace(None, &text, None) {
-                            prompt.error = Some(
-                                "Use um nome em uma linha, sem caracteres de controle.".into(),
-                            );
+                            prompt.error = Some(tr!(guest.single_line).into());
                         } else {
                             prompt.error = None;
                         }
@@ -262,7 +260,7 @@ impl Telinha {
                         let style = window.text_style();
                         let placeholder = text.is_empty();
                         let display: SharedString = if placeholder {
-                            "Seu nome ou apelido".into()
+                            tr!(guest.placeholder).into()
                         } else {
                             text.clone().into()
                         };
@@ -353,19 +351,94 @@ impl Telinha {
                 .w_full()
                 .h(px(24.)),
             );
-        div().flex_1().min_h_0().flex().items_center().justify_center().p_8()
-            .child(div().w(px(520.)).max_w_full().flex().flex_col().gap_5()
-                .child(div().size(px(52.)).rounded(px(14.)).bg(rgb(SUNK)).flex().items_center().justify_center().child(icon("icons/people.svg", 25., FG)))
-                .child(heading("Como podemos chamar você?"))
-                .child(div().text_color(rgb(MUTED)).line_height(px(22.)).child("Escolha o nome que seus amigos vão ver na sessão."))
-                .child(div().mt_2().flex().items_center().justify_between().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Seu nome"))
-                    .child(div().text_xs().text_color(rgb(if count > telinha_shared::MAX_GUEST_NAME_CHARS { WARN } else { MUTED })).child(format!("{count}/{}", telinha_shared::MAX_GUEST_NAME_CHARS))))
-                .child(field)
-                .when_some(error, |form, error| form.child(div().text_sm().text_color(rgb(WARN)).child(error)))
-                .child(div().text_xs().text_color(rgb(MUTED)).line_height(px(19.)).child("Vamos lembrar neste computador. Você pode editar antes de entrar novamente."))
-                .child(div().pt_3().flex().items_center().gap_3()
-                    .child(button("guest-name-confirm", "Entrar na sessão", true).on_click(cx.listener(|this, _, _, cx| this.confirm_guest_name(cx))))
-                    .child(quiet_button("guest-name-cancel", "Cancelar").on_click(cx.listener(|this, _, _, cx| this.cancel_guest_name(cx))))))
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_8()
+            .child(
+                div()
+                    .w(px(520.))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(
+                        div()
+                            .size(px(52.))
+                            .rounded(px(14.))
+                            .bg(rgb(SUNK))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("icons/people.svg", 25., FG)),
+                    )
+                    .child(heading(tr!(guest.title)))
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .line_height(px(22.))
+                            .child(tr!(guest.description)),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(tr!(guest.name)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(
+                                        if count > telinha_shared::MAX_GUEST_NAME_CHARS {
+                                            WARN
+                                        } else {
+                                            MUTED
+                                        },
+                                    ))
+                                    .child(format!(
+                                        "{count}/{}",
+                                        telinha_shared::MAX_GUEST_NAME_CHARS
+                                    )),
+                            ),
+                    )
+                    .child(field)
+                    .when_some(error, |form, error| {
+                        form.child(div().text_sm().text_color(rgb(WARN)).child(error))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .line_height(px(19.))
+                            .child(tr!(guest.remember)),
+                    )
+                    .child(
+                        div()
+                            .pt_3()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                button("guest-name-confirm", tr!(guest.join), true).on_click(
+                                    cx.listener(|this, _, _, cx| this.confirm_guest_name(cx)),
+                                ),
+                            )
+                            .child(
+                                quiet_button("guest-name-cancel", tr!(common.cancel)).on_click(
+                                    cx.listener(|this, _, _, cx| this.cancel_guest_name(cx)),
+                                ),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 }
@@ -419,7 +492,7 @@ impl EntityInputHandler for Telinha {
         if prompt.input.replace(range, text, None) {
             prompt.error = None;
         } else {
-            prompt.error = Some("Use um nome em uma linha, sem caracteres de controle.".into());
+            prompt.error = Some(tr!(guest.single_line).into());
         }
         cx.notify();
     }

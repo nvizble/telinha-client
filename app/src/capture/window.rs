@@ -6,7 +6,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow},
 };
 
-const CLOSED: &str = "A janela compartilhada foi fechada. A transmissão de tela foi encerrada. Escolha outra janela para continuar.";
+const CLOSED: &str = tr!(capture.shared_window_closed);
 
 pub(super) struct Target {
     id: u64,

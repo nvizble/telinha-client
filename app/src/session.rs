@@ -7,7 +7,6 @@ use anyhow::{Context, anyhow};
 use futures_util::StreamExt;
 use livekit::webrtc::video_frame::native::VideoFrameBufferExt;
 use livekit::{
-    options::{TrackPublishOptions, VideoCodec, VideoEncoding},
     prelude::*,
     webrtc::{
         prelude::VideoFormatType, video_source::RtcVideoSource,
@@ -25,6 +24,13 @@ use std::{
 };
 use telinha_shared::{Quality, RoomCode, SessionCredentials};
 use tokio::sync::{mpsc, watch};
+
+#[cfg(test)]
+mod switch_test;
+pub(crate) mod video;
+
+#[cfg(target_os = "windows")]
+use livekit::options::TrackPublishOptions;
 
 pub struct Pixels {
     pub track: String,
@@ -51,7 +57,10 @@ pub enum Event {
     Error(String),
     Notice(String),
     Reconnecting(bool),
-    Participants(Vec<crate::participants::Person>),
+    Participants {
+        people: Vec<crate::participants::Person>,
+        connections: usize,
+    },
     Sources {
         request: u64,
         result: Result<Vec<Source>, String>,
@@ -65,8 +74,9 @@ pub enum Event {
     StreamAdded(RemoteStream),
     StreamPaused(String),
     StreamRemoved(String),
-    StreamSound(crate::sounds::Cue),
-    Publishing(Option<String>),
+    ScreenStarted(String),
+    Publishing(Option<(String, Quality)>),
+    ScreenLimited,
     CaptureFps(u64),
     QualityStatus(crate::adaptive::Status),
     Cameras {
@@ -270,11 +280,7 @@ impl Backend {
                                         Ok::<_, anyhow::Error>((sources, audio_sources))
                                     })
                                     .await
-                                    .unwrap_or_else(|_| {
-                                        Err(anyhow!(
-                                            "Não deu pra listar as janelas. Tente de novo."
-                                        ))
-                                    })
+                                    .unwrap_or_else(|_| Err(anyhow!(tr!(session.list_failed))))
                                     .map_err(|e| e.to_string());
                                     let (result, audio_sources) = match result {
                                         Ok((sources, audio_sources)) => {
@@ -291,8 +297,10 @@ impl Backend {
                                     let mut previews =
                                         futures_util::stream::iter(sources.into_iter().enumerate())
                                             .map(|(index, source)| async move {
-                                                let image = if index
-                                                    < crate::source_preview::MAX_PREVIEWS
+                                                // X11 lists source IDs, but the snapshot
+                                                // worker is only implemented on Windows.
+                                                let image = if cfg!(target_os = "windows")
+                                                    && index < crate::source_preview::MAX_PREVIEWS
                                                     && source.id.is_some()
                                                 {
                                                     crate::source_preview::snapshot(source)
@@ -421,12 +429,12 @@ async fn resolve_with_account(
     guest_name: Option<&str>,
     public_key: &str,
 ) -> anyhow::Result<SessionCredentials> {
-    let url = reqwest::Url::parse(server_url).context("Endereço do servidor inválido.")?;
+    let url = reqwest::Url::parse(server_url).context(tr!(session.invalid_server))?;
     anyhow::ensure!(
         url.scheme() == "https"
             || (url.scheme() == "http"
                 && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
-        "Use HTTPS no servidor, ou HTTP apenas em localhost."
+        tr!(session.insecure_server)
     );
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
@@ -441,13 +449,14 @@ async fn resolve_with_account(
     if let Some(token) = account_token {
         request = request.bearer_auth(token);
     } else {
-        let name = telinha_shared::normalize_guest_name(guest_name.unwrap_or_default())
+        let name = crate::locale::guest_name(guest_name.unwrap_or_default())
             .map_err(|message| anyhow!(message))?;
         request = request.query(&[("guest_name", name)]);
     }
-    let response = request.send().await.map_err(|_| {
-        anyhow!("Não deu pra conectar ao servidor. Confira sua internet e tente de novo.")
-    })?;
+    let response = request
+        .send()
+        .await
+        .map_err(|_| anyhow!(tr!(session.offline)))?;
     if !response.status().is_success() {
         #[derive(serde::Deserialize)]
         struct ErrorResponse {
@@ -457,16 +466,16 @@ async fn resolve_with_account(
             .json::<ErrorResponse>()
             .await
             .map(|e| e.message)
-            .unwrap_or_else(|_| "O servidor não conseguiu abrir a sessão. Tente de novo.".into());
+            .unwrap_or_else(|_| tr!(session.open_failed).into());
         return Err(anyhow!(message));
     }
     let credentials = response
         .json::<SessionCredentials>()
         .await
-        .context("O servidor enviou uma resposta inválida.")?;
+        .context(tr!(session.invalid_response))?;
     anyhow::ensure!(
         credentials.room == code.as_str(),
-        "O servidor respondeu com outra sessão."
+        tr!(session.room_mismatch)
     );
     Ok(credentials)
 }
@@ -478,8 +487,13 @@ struct SessionRequest {
     guest_name: Option<String>,
 }
 
-fn people_in_room(room: &Room) -> Vec<crate::participants::Person> {
-    crate::participants::roster(
+fn connection_count(room: &Room) -> usize {
+    // A full room update and individual join/leave events can arrive apart.
+    (room.num_participants() as usize).max(room.remote_participants().len() + 1)
+}
+
+fn participants_event(room: &Room) -> Event {
+    let people = crate::participants::roster(
         std::iter::once(Participant::Local(room.local_participant()))
             .chain(
                 room.remote_participants()
@@ -501,7 +515,11 @@ fn people_in_room(room: &Room) -> Vec<crate::participants::Person> {
                         .any(|track| track.source() == TrackSource::Camera && !track.is_muted()),
                 }
             }),
-    )
+    );
+    Event::Participants {
+        people,
+        connections: connection_count(room),
+    }
 }
 
 async fn session(
@@ -531,10 +549,8 @@ async fn session(
             Room::connect(&credentials.url, &credentials.token, options),
         )
         .await
-        .context("A conexão demorou demais. Tente de novo.")?
-        .map_err(|_| {
-            anyhow!("Não deu pra entrar na sessão. Confira a conexão com o servidor de vídeo.")
-        })?;
+        .context(tr!(session.timeout))?
+        .map_err(|_| anyhow!(tr!(session.join_failed)))?;
         let receipt = credentials
             .feedback_token
             .map(|token| crate::feedback::Receipt {
@@ -553,12 +569,12 @@ async fn session(
         }
     };
     events.send(Event::Connected(receipt));
-    events.send(Event::Participants(people_in_room(&room)));
+    events.send(participants_event(&room));
     tokio::select! {
         _ = shutdown.changed() => {},
         result = encryption.run() => {
             if result.is_err() {
-                events.send(Event::Error("A troca segura de chaves foi interrompida. Entre na sessão novamente.".into()));
+                events.send(Event::Error(tr!(session.keys_interrupted).into()));
             }
         },
         _ = connected(&room, commands, room_events, events.clone(), media, volume) => {},
@@ -585,6 +601,83 @@ struct Sharing {
     _audio: Option<audio::windows::ProcessAudio>,
     #[cfg(target_os = "windows")]
     audio_application: Option<audio::Source>,
+}
+
+impl Sharing {
+    async fn install_track(
+        &mut self,
+        room: &Room,
+        track: LocalVideoTrack,
+        preview: &crate::local_preview::State,
+    ) {
+        let previous = std::mem::replace(&mut self.track, track);
+        previous.disable();
+        let _ = room
+            .local_participant()
+            .unpublish_track(&previous.sid())
+            .await;
+        self._preview = crate::local_preview::Worker::start(self.track.clone(), preview.clone());
+    }
+
+    async fn replace_screen(
+        &mut self,
+        room: &Room,
+        mut next: Capture,
+        name: &str,
+        preview: &crate::local_preview::State,
+    ) -> anyhow::Result<()> {
+        let previous = self.capture.source.video_resolution();
+        let size = next.source.video_resolution();
+        let same_quality = self.capture.control.ceiling() == next.control.ceiling();
+        // The source's initial dimensions also set the thumbnail scale. A
+        // small window can have no thumbnail at all, even at the same ceiling.
+        if same_quality && (previous.width, previous.height) == (size.width, size.height) {
+            next.replace(&self.capture);
+        } else {
+            next.control.preserve_profile(&self.capture.control);
+            // LiveKit 0.10.1 sets the sender limits at publish time. Prepare
+            // a new video publication before retiring the previous one, so a
+            // rejected switch leaves the old screen, audio and camera intact.
+            let track = publish_screen(room, &next, name).await?;
+            self.install_track(room, track, preview).await;
+        }
+        self.capture = next;
+        self._adaptive =
+            crate::adaptive::Worker::start(self.track.clone(), self.capture.control.clone());
+        Ok(())
+    }
+}
+
+async fn enforce_room_limit(
+    room: &Room,
+    sharing: &mut Option<Sharing>,
+    events: &Events,
+    preview: &crate::local_preview::State,
+) {
+    let Some(current) = sharing else { return };
+    let quality = current.capture.control.ceiling();
+    if quality != Quality::QuadHd30 || quality.for_room(connection_count(room)) == quality {
+        return;
+    }
+
+    // Stop the expensive sender before negotiating the smaller one. If that
+    // fails, stop screen sharing rather than silently exceeding the room cap.
+    current.track.disable();
+    current.capture.limit_to_full_hd();
+    match publish_screen(room, &current.capture, &current.track.name()).await {
+        Ok(track) => {
+            current.install_track(room, track, preview).await;
+            current._adaptive = crate::adaptive::Worker::start(
+                current.track.clone(),
+                current.capture.control.clone(),
+            );
+            events.send(Event::ScreenLimited);
+        }
+        Err(error) => {
+            unpublish(room, sharing, events).await;
+            events.send(Event::Error(error.to_string()));
+        }
+    }
 }
 
 async fn unpublish(room: &Room, sharing: &mut Option<Sharing>, events: &Events) {
@@ -652,6 +745,16 @@ fn announce(
     }));
 }
 
+fn apply_video_quality(publication: &RemoteTrackPublication, plan: &WatchPlan) {
+    if publication.kind() == TrackKind::Video
+        && publication.simulcasted()
+        && publication.is_subscribed()
+        && let Some(quality) = plan.video_quality(publication.sid().as_str())
+    {
+        publication.set_video_quality(quality);
+    }
+}
+
 pub(crate) fn apply_subscriptions(room: &Room, plan: &WatchPlan) {
     let mut start = Vec::new();
     for peer in room.remote_participants().into_values() {
@@ -676,6 +779,8 @@ pub(crate) fn apply_subscriptions(room: &Room, plan: &WatchPlan) {
                 } else {
                     publication.set_subscribed(false);
                 }
+            } else if wanted {
+                apply_video_quality(&publication, plan);
             }
         }
     }
@@ -726,7 +831,7 @@ async fn connected(
                     let (faults, receiver) = mpsc::unbounded_channel();
                     preparing_screen.spawn(async move {
                         let capture = Capture::start(source.clone(), quality, faults).await;
-                        (request, source, quality, audio, capture, receiver)
+                        (request, source, audio, capture, receiver)
                     });
                 }
                 Some(SessionCommand::StartCamera { request, device }) => {
@@ -750,16 +855,21 @@ async fn connected(
                 None => break,
             },
             Some(result) = preparing_screen.join_next(), if !preparing_screen.is_empty() => {
-                if let Ok((request, source, quality, audio, capture, receiver)) = result && request == share_request {
+                if let Ok((request, source, audio, capture, receiver)) = result && request == share_request {
                     match capture {
                         Ok(mut capture) => {
+                            // The room can grow while a system picker is open.
+                            let requested = capture.control.ceiling();
+                            let limited = requested.for_room(connection_count(room)) != requested;
+                            if limited {
+                                capture.limit_to_full_hd();
+                            }
+                            let quality = capture.control.ceiling();
                             if let Some(current) = &mut sharing {
-                                capture.replace(&current.capture);
-                                current.capture = capture;
-                                current._adaptive = crate::adaptive::Worker::start(current.track.clone(), current.capture.control.clone());
-                                capture_faults = receiver;
-                                previous_frames = 0;
-                                events.send(Event::Publishing(Some(source.name)));
+                                if let Err(error) = current.replace_screen(room, capture, &source.name, &media.preview).await {
+                                    events.send(Event::Error(error.to_string()));
+                                    continue;
+                                }
                                 #[cfg(target_os = "windows")]
                                 if current.audio_application != audio || (audio.is_some() && current._audio.is_none()) {
                                     current._audio.take();
@@ -771,20 +881,25 @@ async fn connected(
                                 }
                             } else {
                                 let (audio_faults, audio_receiver) = mpsc::unbounded_channel();
-                                match publish(room, capture, source.clone(), quality, audio, PublishContext { audio_faults, events: &events, preview: &media.preview }).await {
+                                match publish(room, capture, &source.name, audio, PublishContext { audio_faults, events: &events, preview: &media.preview }).await {
                                     Ok(value) => {
                                         sharing = Some(value);
-                                        capture_faults = receiver;
                                         audio_errors = audio_receiver;
-                                        previous_frames = 0;
-                                        events.send(Event::Publishing(Some(source.name)));
                                     }
                                     Err(error) => {
                                         unpublish(room, &mut sharing, &events).await;
                                         events.send(Event::Error(error.to_string()));
+                                        continue;
                                     }
                                 }
                             }
+                            capture_faults = receiver;
+                            previous_frames = 0;
+                            events.send(Event::Publishing(Some((source.name, quality))));
+                            if limited {
+                                events.send(Event::ScreenLimited);
+                            }
+                            enforce_room_limit(room, &mut sharing, &events, &media.preview).await;
                         }
                         Err(error) => events.send(Event::Error(error.to_string())),
                     }
@@ -829,7 +944,7 @@ async fn connected(
             },
             fault = capture_faults.recv(), if sharing.is_some() => {
                 unpublish(room, &mut sharing, &events).await;
-                events.send(Event::Error(fault.unwrap_or_else(|| "A captura terminou. Escolha a janela de novo para continuar.".into())));
+                events.send(Event::Error(fault.unwrap_or_else(|| tr!(session.capture_ended).into())));
             },
             Some(fault) = audio_errors.recv(), if sharing.is_some() => {
                 #[cfg(target_os = "windows")]
@@ -839,7 +954,7 @@ async fn connected(
                         let _ = tokio::time::timeout(Duration::from_secs(4), room.local_participant().unpublish_track(&publication.sid())).await;
                     }
                 }
-                events.send(Event::Notice(format!("O vídeo continua sem som. {fault}")));
+                events.send(Event::Notice(tr!(session.audio_stopped, fault = fault)));
             },
             _ = tick.tick() => if let Some(sharing) = &sharing {
                 let frames = sharing.capture.frames.load(Ordering::Relaxed);
@@ -847,16 +962,11 @@ async fn connected(
                 events.send(Event::QualityStatus(sharing.capture.control.status()));
             },
             event = room_events.recv() => {
-                // Publication events describe actual starts/stops. Subscription
-                // changes also happen on reconnect and must not repeat the cue.
-                let sound = match &event {
-                    Some(RoomEvent::TrackPublished { publication, .. })
-                        if publication.source() == TrackSource::Screenshare => Some(crate::sounds::Cue::Started),
-                    Some(RoomEvent::TrackUnpublished { publication, .. })
-                        if publication.source() == TrackSource::Screenshare => Some(crate::sounds::Cue::Stopped),
-                    _ => None,
-                };
-                if let Some(sound) = sound { events.send(Event::StreamSound(sound)); }
+                if matches!(&event,
+                    Some(RoomEvent::ParticipantConnected(_) | RoomEvent::RoomUpdated { .. } | RoomEvent::Reconnected)
+                ) {
+                    enforce_room_limit(room, &mut sharing, &events, &media.preview).await;
+                }
                 match event {
                     Some(RoomEvent::Connected { participants_with_tracks }) => {
                         for (peer, publications) in participants_with_tracks {
@@ -865,16 +975,22 @@ async fn connected(
                         apply_subscriptions(room, &watching.borrow());
                     }
                     Some(RoomEvent::TrackPublished { publication, participant }) => {
+                        // Initial discovery and resubscription must stay silent.
+                        if publication.source() == TrackSource::Screenshare {
+                            events.send(Event::ScreenStarted(participant.identity().to_string()));
+                        }
                         announce(&publication, &participant, &events);
                         apply_subscriptions(room, &watching.borrow());
-                        events.send(Event::Participants(people_in_room(room)));
+                        events.send(participants_event(room));
                     }
                     Some(RoomEvent::TrackSubscribed { track, publication, participant }) => {
                         if !publication.is_desired() || !publication.is_subscribed() { continue; }
                         if publication.encryption_type() != livekit::e2ee::EncryptionType::Gcm {
-                            events.send(Event::Error("Uma transmissão sem criptografia foi bloqueada. Todos precisam atualizar o Telinha.".into()));
+                            events.send(Event::Error(tr!(session.insecure_track).into()));
                             break;
                         }
+                        // The SFU may ignore settings sent before subscription.
+                        apply_video_quality(&publication, &watching.borrow());
                         let sid = publication.sid().to_string();
                         if let Some(previous) = tasks.0.remove(&sid) { previous.abort(); }
                         match track {
@@ -892,12 +1008,13 @@ async fn connected(
                                         let (preview_width, preview_height, interval) = if kind == VideoKind::Camera {
                                             camera::view_profile(frame.buffer.width(), frame.buffer.height(), !gallery && focus.as_deref() == Some(&stream_id))
                                         } else {
-                                            let (width, height) = camera::fit(frame.buffer.width(), frame.buffer.height(), 640, 360);
-                                            (width, height, Duration::from_millis(100))
+                                            let (max_w, max_h, fps) = video::SCREEN_PREVIEW;
+                                            let (width, height) = camera::fit(frame.buffer.width(), frame.buffer.height(), max_w, max_h);
+                                            (width, height, Duration::from_millis(1000 / u64::from(fps)))
                                         };
                                         if (kind == VideoKind::Camera || gallery) && last_preview.elapsed() < interval { continue; }
                                         let mut buffer = frame.buffer.to_i420();
-                                        let (width,height) = if kind == VideoKind::Camera || gallery { (preview_width, preview_height) } else { Quality::FullHd30.fit(frame.buffer.width(),frame.buffer.height()) };
+                                        let (width,height) = if kind == VideoKind::Camera || gallery { (preview_width, preview_height) } else { Quality::QuadHd30.fit(frame.buffer.width(),frame.buffer.height()) };
                                         if (width,height) != (frame.buffer.width(), frame.buffer.height()) { buffer = buffer.scale(width as i32,height as i32); }
                                         let mut bgra = vec![0; width as usize * height as usize * 4];
                                         buffer.to_argb(VideoFormatType::ARGB, &mut bgra, width * 4, width as i32, height as i32);
@@ -954,13 +1071,14 @@ async fn connected(
                         if publication.source() == TrackSource::ScreenshareAudio {
                             apply_subscriptions(room, &watching.borrow());
                         }
-                        events.send(Event::Participants(people_in_room(room)));
+                        events.send(participants_event(room));
                     }
                     Some(RoomEvent::ParticipantConnected(_)) | Some(RoomEvent::ParticipantDisconnected(_))
+                    | Some(RoomEvent::RoomUpdated { .. })
                     | Some(RoomEvent::ParticipantNameChanged { .. }) | Some(RoomEvent::ParticipantMetadataChanged { .. })
                     | Some(RoomEvent::LocalTrackPublished { .. })
                     | Some(RoomEvent::LocalTrackUnpublished { .. }) | Some(RoomEvent::LocalTrackRepublished { .. })
-                    | Some(RoomEvent::TrackMuted { .. }) | Some(RoomEvent::TrackUnmuted { .. }) => events.send(Event::Participants(people_in_room(room))),
+                    | Some(RoomEvent::TrackMuted { .. }) | Some(RoomEvent::TrackUnmuted { .. }) => events.send(participants_event(room)),
                     Some(RoomEvent::Reconnecting) => events.send(Event::Reconnecting(true)),
                     Some(RoomEvent::Reconnected) => {
                         for peer in room.remote_participants().into_values() {
@@ -969,11 +1087,11 @@ async fn connected(
                             }
                         }
                         apply_subscriptions(room, &watching.borrow());
-                        events.send(Event::Participants(people_in_room(room)));
+                        events.send(participants_event(room));
                         events.send(Event::Reconnecting(false));
                     },
-                    Some(RoomEvent::TrackSubscriptionFailed { .. }) => events.send(Event::Notice("Não deu pra receber uma transmissão. Tente sair e entrar de novo.".into())),
-                    Some(RoomEvent::Disconnected { .. }) | None => { events.send(Event::Error("A sessão foi desconectada. Tente entrar de novo.".into())); break; },
+                    Some(RoomEvent::TrackSubscriptionFailed { .. }) => events.send(Event::Notice(tr!(session.subscribe_failed).into())),
+                    Some(RoomEvent::Disconnected { .. }) | None => { events.send(Event::Error(tr!(session.disconnected).into())); break; },
                     _ => {},
                 }
             }
@@ -983,32 +1101,19 @@ async fn connected(
 
 async fn publish_camera(room: &Room, capture: &camera::Capture) -> anyhow::Result<()> {
     let track = LocalVideoTrack::create_video_track(
-        "Webcam",
+        tr!(session.webcam),
         RtcVideoSource::Native(capture.source.clone()),
     );
     tokio::time::timeout(
         Duration::from_secs(12),
         room.local_participant().publish_track(
             LocalTrack::Video(track),
-            TrackPublishOptions {
-                source: TrackSource::Camera,
-                simulcast: false,
-                video_codec: if cfg!(target_os = "macos") {
-                    VideoCodec::H264
-                } else {
-                    VideoCodec::VP8
-                },
-                video_encoding: Some(VideoEncoding {
-                    max_bitrate: 1_200_000,
-                    max_framerate: 30.,
-                }),
-                ..Default::default()
-            },
+            video::camera_options(capture.source.video_resolution()),
         ),
     )
     .await
-    .context("A conexão demorou para publicar a webcam. Tente novamente.")?
-    .context("Não deu pra publicar a webcam. Confira a conexão e tente novamente.")?;
+    .context(tr!(session.camera_timeout))?
+    .context(tr!(session.camera_failed))?;
     Ok(())
 }
 
@@ -1018,11 +1123,30 @@ struct PublishContext<'a> {
     preview: &'a crate::local_preview::State,
 }
 
+async fn publish_screen(
+    room: &Room,
+    capture: &Capture,
+    name: &str,
+) -> anyhow::Result<LocalVideoTrack> {
+    let track =
+        LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(capture.source.clone()));
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        room.local_participant().publish_track(
+            LocalTrack::Video(track.clone()),
+            video::screen_options(capture.control.ceiling(), capture.source.video_resolution()),
+        ),
+    )
+    .await
+    .context(tr!(session.publish_timeout))?
+    .context(tr!(session.publish_failed))?;
+    Ok(track)
+}
+
 async fn publish(
     room: &Room,
     capture: Capture,
-    source: Source,
-    quality: Quality,
+    name: &str,
     audio_application: Option<audio::Source>,
     context: PublishContext<'_>,
 ) -> anyhow::Result<Sharing> {
@@ -1031,34 +1155,7 @@ async fn publish(
         events,
         preview,
     } = context;
-    let track = LocalVideoTrack::create_video_track(
-        &source.name,
-        RtcVideoSource::Native(capture.source.clone()),
-    );
-    room.local_participant()
-        .publish_track(
-            LocalTrack::Video(track.clone()),
-            TrackPublishOptions {
-                source: TrackSource::Screenshare,
-                simulcast: false,
-                // H.264 on macOS uses VideoToolbox. VP8 is the conservative CPU baseline
-                // on Windows; the spike can override this without changing capture.
-                video_codec: match std::env::var("TELINHA_CODEC").as_deref() {
-                    Ok("h264") => VideoCodec::H264,
-                    Ok("vp9") => VideoCodec::VP9,
-                    Ok("av1") => VideoCodec::AV1,
-                    _ if cfg!(target_os = "macos") => VideoCodec::H264,
-                    _ => VideoCodec::VP8,
-                },
-                video_encoding: Some(VideoEncoding {
-                    max_bitrate: quality.bitrate(),
-                    max_framerate: quality.fps() as f64,
-                }),
-                ..Default::default()
-            },
-        )
-        .await
-        .context("Não deu pra publicar a tela. Tente de novo.")?;
+    let track = publish_screen(room, &capture, name).await?;
     #[cfg(target_os = "windows")]
     let audio = publish_audio(room, audio_application.clone(), audio_faults, events).await;
     #[cfg(not(target_os = "windows"))]
@@ -1098,8 +1195,8 @@ async fn publish_audio(
 ) -> Option<audio::windows::ProcessAudio> {
     if let Some(application) = audio_application {
         let name = match &application {
-            audio::Source::Desktop => "Áudio do desktop",
-            audio::Source::Application(_) => "Áudio do aplicativo",
+            audio::Source::Desktop => tr!(session.desktop_audio),
+            audio::Source::Application(_) => tr!(session.app_audio),
         };
         let result = async {
             let capture = audio::windows::ProcessAudio::start(application, audio_faults).await?;
@@ -1118,15 +1215,18 @@ async fn publish_audio(
                 ),
             )
             .await
-            .context("A conexão demorou para publicar o som do programa.")?
-            .context("Não deu pra publicar o som do programa.")?;
+            .context(tr!(session.audio_timeout))?
+            .context(tr!(session.audio_failed))?;
             Ok::<_, anyhow::Error>(capture)
         }
         .await;
         match result {
             Ok(capture) => Some(capture),
             Err(error) => {
-                events.send(Event::Notice(format!("O vídeo continua sem som. {error} O áudio por programa requer Windows build 20348 ou posterior.")));
+                events.send(Event::Notice(tr!(
+                    session.audio_requirements,
+                    error = error
+                )));
                 None
             }
         }

@@ -74,9 +74,11 @@ pub struct Telinha {
     notice: Option<(String, Instant)>,
     reconnecting: bool,
     participants: Vec<crate::participants::Person>,
+    room_connections: usize,
     participants_open: bool,
     streams: Vec<RemoteStream>,
     stream_selection: crate::stream_selection::Selection,
+    screen_alerts: crate::stream_selection::ScreenAlerts,
     gallery: bool,
     gallery_page: usize,
     screen_images: HashMap<String, Arc<RenderImage>>,
@@ -106,6 +108,7 @@ pub struct Telinha {
     source_previews: HashMap<usize, Arc<RenderImage>>,
     source_preview_done: HashSet<usize>,
     quality: Quality,
+    picker_quality: Quality,
     quality_status: Option<crate::adaptive::Status>,
     audio_sources: Vec<crate::audio::Application>,
     audio_selection: audio_selection::Selection,
@@ -171,9 +174,11 @@ impl Telinha {
             notice: None,
             reconnecting: false,
             participants: vec![],
+            room_connections: 0,
             participants_open: false,
             streams: vec![],
             stream_selection: crate::stream_selection::Selection::default(),
+            screen_alerts: Default::default(),
             gallery: false,
             gallery_page: 0,
             screen_images: HashMap::new(),
@@ -203,6 +208,7 @@ impl Telinha {
             source_previews: HashMap::new(),
             source_preview_done: HashSet::new(),
             quality: Quality::FullHd30,
+            picker_quality: Quality::FullHd30,
             quality_status: None,
             audio_sources: vec![],
             sharing_audio: audio_selection::Selection::Off,
@@ -298,12 +304,17 @@ impl Telinha {
                         cx.spawn(async move |this, cx| {
                             let result = save.await;
                             let _ = this.update(cx, |this, cx| {
-                                if this.auth_generation != generation { return; }
+                                if this.auth_generation != generation {
+                                    return;
+                                }
                                 this.auth_busy = false;
-                                if result.is_err() { this.auth_error = Some("Você entrou, mas não foi possível salvar a conta neste computador.".into()); }
+                                if result.is_err() {
+                                    this.auth_error = Some(tr!(account.save_failed).into());
+                                }
                                 cx.notify();
                             });
-                        }).detach();
+                        })
+                        .detach();
                     } else {
                         self.auth_busy = false;
                     }
@@ -326,12 +337,20 @@ impl Telinha {
                         cx.spawn(async move |this, cx| {
                             let result = deletion.await;
                             let _ = this.update(cx, |this, cx| {
-                                if this.auth_generation != generation { return; }
+                                if this.auth_generation != generation {
+                                    return;
+                                }
                                 this.auth_busy = false;
-                                if result.as_ref().is_err_and(|error| !crate::account::credentials_missing(error)) { this.auth_error = Some("A sessão foi encerrada, mas o sistema não conseguiu apagar a credencial salva.".into()); }
+                                if result
+                                    .as_ref()
+                                    .is_err_and(|error| !crate::account::credentials_missing(error))
+                                {
+                                    this.auth_error = Some(tr!(account.remove_failed).into());
+                                }
                                 cx.notify();
                             });
-                        }).detach();
+                        })
+                        .detach();
                     }
                 }
                 crate::account::Event::Error(message) => {
@@ -411,7 +430,7 @@ impl Telinha {
                                 .is_some_and(|room| room.as_str() == call.room)
                         })
                         .map(|call| format!("#{} · {}", call.channel_name, call.guild_name))
-                        .unwrap_or_else(|| "Sessão por link".into());
+                        .unwrap_or_else(|| tr!(stage.link_session).into());
                     self.feedback.connected(self.generation, receipt, label);
                     self.connection = Connection::Connected;
                     self.error = None;
@@ -423,6 +442,7 @@ impl Telinha {
                         Instant::now(),
                     );
                     self.participants.clear();
+                    self.room_connections = 0;
                     self.participants_open = false;
                     self.connection = Connection::Home;
                     self.set_publishing(None);
@@ -430,6 +450,7 @@ impl Telinha {
                     self.close_source_picker(cx);
                     self.reconnecting = false;
                     self.streams.clear();
+                    self.screen_alerts = Default::default();
                     self.reset_cameras(cx);
                     self.select_stream(None, cx);
                 }
@@ -439,8 +460,16 @@ impl Telinha {
                     self.loading_sources = false;
                 }
                 Event::Notice(message) => self.toast(message),
-                Event::Reconnecting(value) => self.reconnecting = value,
-                Event::Participants(people) => {
+                Event::Reconnecting(value) => {
+                    self.reconnecting = value;
+                    self.screen_alerts = Default::default();
+                }
+                Event::Participants {
+                    people,
+                    connections,
+                } => {
+                    self.room_connections = connections;
+                    self.picker_quality = self.picker_quality.for_room(connections);
                     for person in &people {
                         if let Some(profile) = &person.profile {
                             self.request_avatar(&profile.avatar_url);
@@ -493,8 +522,7 @@ impl Telinha {
                         .audio_selection
                         .refresh(self.audio_sources.iter().map(audio_application_key))
                     {
-                        self.audio_selection_warning =
-                            Some("O aplicativo saiu. Escolha outro ou use Sem áudio.");
+                        self.audio_selection_warning = Some(tr!(picker.app_exited));
                         self.audio_apps_open = true;
                     }
                 }
@@ -557,34 +585,38 @@ impl Telinha {
                     self.cameras.retain(|s| s.id != id);
                     self.drop_camera_image(&id, cx);
                     let selected = self.stream_selection.removed(&id);
-                    if let Some(removed) = self.streams.iter().find(|s| s.id == id) {
-                        self.toast(format!("{} parou de transmitir.", removed.title));
-                    }
-                    self.streams.retain(|s| s.id != id);
+                    self.screen_alerts
+                        .remove(&mut self.streams, &id, Instant::now());
                     if selected {
                         self.stream_selection.recover(&self.streams, &id);
                         self.sync_stream_selection(cx);
                     }
                 }
-                Event::StreamSound(cue) => {
-                    if !self.reconnecting {
-                        sounds::play(cue, self.backend.volume.clone());
+                Event::ScreenStarted(participant) => {
+                    if !self.reconnecting && self.screen_alerts.started(&self.streams, &participant)
+                    {
+                        sounds::play(Cue::Started, self.backend.volume.clone());
                     }
                 }
-                Event::Publishing(name) => {
-                    if name.is_some() {
+                Event::Publishing(publication) => {
+                    let name = publication.map(|(name, quality)| {
+                        self.quality = quality;
                         self.sharing_audio = self.audio_selection;
-                    }
-                    if name.is_some() {
                         self.close_source_picker(cx);
                         self.starting = false;
-                    }
+                        name
+                    });
                     let had_preview = self.local_preview;
                     self.set_publishing(name);
                     self.sync_preview_enabled();
                     if had_preview && !self.local_preview {
                         self.sync_stream_selection(cx);
                     }
+                }
+                Event::ScreenLimited => {
+                    self.quality = Quality::FullHd30;
+                    self.quality_status = None;
+                    self.toast(tr!(stage.room_grew).into());
                 }
                 Event::CaptureFps(fps) => self.fps = fps,
                 Event::QualityStatus(status) => self.quality_status = Some(status),
@@ -643,7 +675,7 @@ impl Telinha {
             {
                 // A confirmed exit/move ends capture even while connecting or a picker is open.
                 self.leave_session(cx);
-                self.toast("Você saiu da call do Discord. A sessão foi encerrada.".into());
+                self.toast(tr!(app.left_call).into());
                 changed = true;
             }
             if let Some(status) = &self.call_status
@@ -660,6 +692,13 @@ impl Telinha {
                 )
             {
                 self.connect_call(call, cx);
+                changed = true;
+            }
+        }
+        if !self.reconnecting {
+            for title in self.screen_alerts.finished(Instant::now()) {
+                sounds::play(Cue::Stopped, self.backend.volume.clone());
+                self.toast(tr!(stage.stopped, title = title));
                 changed = true;
             }
         }
@@ -763,7 +802,7 @@ impl Telinha {
         match RoomCode::from_input(input) {
             Ok(code) => self.connect(code, cx),
             Err(e) => {
-                self.error = Some(e.to_string());
+                self.error = Some(crate::locale::code_error(e));
                 cx.notify();
             }
         }
@@ -786,7 +825,7 @@ impl Telinha {
                 self.connect_room(code, cx);
             }
             Err(_) => {
-                self.call_error = Some("A sessão da call não é válida. Tente novamente.".into());
+                self.call_error = Some(tr!(app.invalid_call).into());
                 cx.notify();
             }
         }
@@ -810,11 +849,13 @@ impl Telinha {
             Instant::now(),
         );
         self.participants.clear();
+        self.room_connections = 0;
         self.participants_open = false;
         self.generation += 1;
         self.guest_prompt = None;
         self.account_menu_open = false;
         self.streams.clear();
+        self.screen_alerts = Default::default();
         self.reset_cameras(cx);
         self.select_stream(None, cx);
         self.input = code.as_str().to_owned();
@@ -825,7 +866,7 @@ impl Telinha {
             .as_ref()
             .filter(|call| call.room == code.as_str())
             .map(|call| format!("#{} · {}", call.channel_name, call.guild_name))
-            .unwrap_or_else(|| "Sessão por link".into());
+            .unwrap_or_else(|| tr!(stage.link_session).into());
         self.feedback.starting(self.generation, label);
         self.error = None;
         self.notice = None;
@@ -858,6 +899,7 @@ impl Telinha {
         );
         self.guest_prompt = None;
         self.participants.clear();
+        self.room_connections = 0;
         self.participants_open = false;
         self.auto_join.leave(self.call_status.as_ref());
         self.generation += 1;
@@ -868,6 +910,7 @@ impl Telinha {
         self.starting = false;
         self.error = None;
         self.streams.clear();
+        self.screen_alerts = Default::default();
         self.reset_cameras(cx);
         self.reconnecting = false;
         self.select_stream(None, cx);
@@ -940,7 +983,7 @@ impl Telinha {
         let id = id.to_owned();
         button_with_icon(
             SharedString::from(format!("stop-watching-{id}")),
-            "Parar de assistir",
+            tr!(stage.stop_watching),
             "icons/close.svg",
             false,
         )
@@ -1017,6 +1060,7 @@ impl Telinha {
             self.refreshing_sources = true;
         } else {
             self.close_source_picker(cx);
+            self.picker_quality = self.quality.for_room(self.room_connections);
         }
         if self.publishing.is_some() {
             self.audio_selection = self.sharing_audio;
@@ -1065,7 +1109,7 @@ impl Telinha {
             && self.audio_selection.select_display()
         {
             self.audio_apps_open = true;
-            self.audio_selection_warning = Some("Escolha Outro app, Desktop ou Sem áudio.");
+            self.audio_selection_warning = Some(tr!(picker.display_audio));
         }
     }
     fn share(&mut self, cx: &mut Context<Self>) {
@@ -1091,7 +1135,7 @@ impl Telinha {
                         .map(crate::audio::Source::Application)
                 },
                 source,
-                quality: self.quality,
+                quality: self.picker_quality,
             });
         }
         cx.notify();
@@ -1136,9 +1180,9 @@ impl Telinha {
             }));
             self.toast(
                 if link {
-                    "Link copiado. Mande pros seus amigos."
+                    tr!(app.link_copied)
                 } else {
-                    "Código copiado."
+                    tr!(app.code_copied)
                 }
                 .into(),
             );
@@ -1154,7 +1198,7 @@ impl Telinha {
                     self.error = None;
                 }
                 Err(error) => {
-                    self.error = Some(error.to_string());
+                    self.error = Some(crate::locale::code_error(error));
                 }
             }
             self.select_all = false;
@@ -1316,10 +1360,7 @@ impl Telinha {
                     }
                     Err(_) => {
                         this.auth_busy = false;
-                        this.auth_error = Some(
-                            "Não foi possível ler a conta salva. Você pode entrar novamente."
-                                .into(),
-                        );
+                        this.auth_error = Some(tr!(account.read_failed).into());
                     }
                 }
                 cx.notify();
@@ -1440,9 +1481,9 @@ impl Telinha {
                             .rounded(px(6.))
                             .text_sm()
                             .child(if self.auth_busy {
-                                "Conectando sua conta…"
+                                tr!(account.connecting)
                             } else {
-                                "Sair da conta"
+                                tr!(account.logout)
                             })
                             .when(can_logout, |item| {
                                 item.cursor_pointer()
@@ -1467,7 +1508,7 @@ impl Telinha {
                                 .pb_2()
                                 .text_xs()
                                 .text_color(rgb(MUTED))
-                                .child("Saia da sessão para encerrar sua conta."),
+                                .child(tr!(account.leave_first)),
                         )
                     });
                 row = row.child(deferred(menu).with_priority(1));
@@ -1478,10 +1519,10 @@ impl Telinha {
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child("Conectando sua conta…"),
+                        .child(tr!(account.connecting)),
                 )
                 .child(
-                    button("discord-cancel", "Cancelar", false).on_click(cx.listener(
+                    button("discord-cancel", tr!(common.cancel), false).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.auth_generation += 1;
                             // Wait for cancellation before connecting as a guest: an
@@ -1509,13 +1550,7 @@ impl Telinha {
                 None | Some(CallStatus::Unavailable { .. })
             )
         {
-            Some(
-                banner(
-                    "Não foi possível conferir a call do Discord. Tentando novamente…",
-                    false,
-                )
-                .into_any_element(),
-            )
+            Some(banner(tr!(app.call_retry), false).into_any_element())
         } else {
             None
         }
@@ -1539,7 +1574,9 @@ impl Telinha {
             .absolute()
             .top(px(72.))
             .when(self.connection == Connection::Home, |card| card.right_4())
-            .when(self.connection == Connection::Connected, |card| card.left_4())
+            .when(self.connection == Connection::Connected, |card| {
+                card.left_4()
+            })
             .w(px(340.))
             .p_4()
             .rounded(px(12.))
@@ -1552,19 +1589,42 @@ impl Telinha {
             .flex_col()
             .gap_3()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Valeu pela companhia!"))
-            .child(div().text_sm().line_height(px(20.)).text_color(rgb(MUTED))
-                .child("Com a volta das transmissões no Discord, vamos encerrar os servidores do Telinha. Esse sempre foi um projeto pessoal, feito nas horas vagas."))
-            .child(div().text_sm().line_height(px(20.)).child("Foi muito bom ter todos vocês por aqui :)"))
-            .child(div().text_sm().line_height(px(20.)).child("Se quiser falar comigo, meu Discord é @nvizble."))
-            .child(div().flex().justify_end().child(
-                button("dismiss-farewell", "Entendi", true).h(px(32.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.farewell.dismiss();
-                        cx.notify();
-                    })),
-            ))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr!(farewell.title)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .line_height(px(20.))
+                    .text_color(rgb(MUTED))
+                    .child(tr!(farewell.body)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .line_height(px(20.))
+                    .child(tr!(farewell.thanks)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .line_height(px(20.))
+                    .child(tr!(farewell.contact)),
+            )
+            .child(
+                div().flex().justify_end().child(
+                    button("dismiss-farewell", tr!(farewell.dismiss), true)
+                        .h(px(32.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.farewell.dismiss();
+                            cx.notify();
+                        })),
+                ),
+            )
             .into_any_element()
     }
 
@@ -1572,16 +1632,13 @@ impl Telinha {
         let text = match &self.update_state {
             crate::updates::State::Idle => return None,
             crate::updates::State::Downloading { version, percent } => {
-                format!("Baixando atualização {version} · {percent}%")
+                tr!(updates.downloading, version = version, percent = percent)
             }
             crate::updates::State::Ready(prepared) => {
                 if self.connection == Connection::Home {
-                    format!("Atualização {} pronta.", prepared.version)
+                    tr!(updates.ready, version = prepared.version)
                 } else {
-                    format!(
-                        "Atualização {} pronta. Saia da sessão para instalar.",
-                        prepared.version
-                    )
+                    tr!(updates.leave_first, version = prepared.version)
                 }
             }
         };
@@ -1599,7 +1656,7 @@ impl Telinha {
             row = row.child(
                 button_with_icon(
                     "apply-update",
-                    "Reiniciar e atualizar",
+                    tr!(updates.restart),
                     "icons/refresh.svg",
                     true,
                 )
@@ -1696,7 +1753,7 @@ impl Render for Telinha {
         );
         window.set_window_title(
             if self.publishing.is_some() || self.camera_publishing.is_some() {
-                "telinha · no ar"
+                tr!(app.live_title)
             } else {
                 "telinha"
             },
@@ -1782,7 +1839,7 @@ impl Render for Telinha {
             }
         }
         if self.reconnecting {
-            root = root.child(banner("A conexão caiu. Reconectando…", true));
+            root = root.child(banner(tr!(app.reconnecting), true));
         }
         if !self.fullscreen
             && let Some(update) = self.update_banner(cx)
@@ -1829,14 +1886,10 @@ impl Render for Telinha {
                                 div()
                                     .text_size(px(24.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Entrando na sessão…"),
+                                    .child(tr!(app.joining)),
                             )
-                            .child(
-                                div()
-                                    .text_color(rgb(MUTED))
-                                    .child("Preparando a conexão com seus amigos."),
-                            )
-                            .child(quiet_button("cancel-connect", "Cancelar").on_click(
+                            .child(div().text_color(rgb(MUTED)).child(tr!(app.preparing)))
+                            .child(quiet_button("cancel-connect", tr!(common.cancel)).on_click(
                                 cx.listener(|this, _, window, cx| this.leave(window, cx)),
                             )),
                     );
@@ -2041,7 +2094,7 @@ fn live_badge() -> Div {
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .child(div().size(px(6.)).rounded_full().bg(rgb(LIVE)))
-        .child("NO AR")
+        .child(tr!(app.live))
 }
 fn banner(message: &str, warning: bool) -> Div {
     div()

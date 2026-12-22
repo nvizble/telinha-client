@@ -3,11 +3,7 @@ use super::*;
 impl Telinha {
     pub(super) fn people_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.participants.len();
-        let label = match count {
-            0 => "Pessoas".into(),
-            1 => "Só você aqui".into(),
-            n => format!("{n} pessoas"),
-        };
+        let label = crate::locale::people_count(count);
         let mut anchor = div().relative().flex_shrink_0().child(
             div()
                 .id("participants-trigger")
@@ -66,10 +62,10 @@ impl Telinha {
                     .map(|profile| profile.display_name.as_str())
                     .unwrap_or(&person.name);
                 let status = match (person.screen, person.camera) {
-                    (true, true) => "Tela e webcam ligadas",
-                    (true, false) => "Compartilhando tela",
-                    (false, true) => "Webcam ligada",
-                    (false, false) => "Na sessão",
+                    (true, true) => tr!(people.both),
+                    (true, false) => tr!(people.sharing),
+                    (false, true) => tr!(people.camera),
+                    (false, false) => tr!(people.active),
                 };
                 let mut title = div().flex().items_center().gap_2().min_w_0().child(
                     div()
@@ -84,7 +80,7 @@ impl Telinha {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("Você"),
+                            .child(tr!(common.you)),
                     );
                 }
                 let mut info = div()
@@ -136,7 +132,7 @@ impl Telinha {
                         .p_3()
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child("Carregando participantes…"),
+                        .child(tr!(people.loading)),
                 );
             }
             let menu = div()
@@ -160,7 +156,7 @@ impl Telinha {
                         .border_color(rgb(LINE))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Pessoas nesta sessão"),
+                        .child(tr!(people.heading)),
                 )
                 .child(list);
             anchor = anchor.child(deferred(menu).with_priority(2));

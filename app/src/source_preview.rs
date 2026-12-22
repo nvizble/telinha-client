@@ -25,14 +25,14 @@ pub async fn snapshot(source: Source) -> anyhow::Result<image::RgbaImage> {
         Kind::Window => "window",
         Kind::Screen => "screen",
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Kind::Generic => anyhow::bail!("A prévia é mostrada pelo sistema."),
+        Kind::Generic => anyhow::bail!(tr!(preview.system_picker)),
     };
     let mut command = Command::new(std::env::current_exe()?);
     command
         .args([
             "--source-preview",
             kind,
-            &source.id.context("Fonte sem identificação.")?.to_string(),
+            &source.id.context(tr!(preview.missing_id))?.to_string(),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -43,16 +43,16 @@ pub async fn snapshot(source: Source) -> anyhow::Result<image::RgbaImage> {
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let mut worker = Worker(command.spawn()?);
-    let output = worker.0.stdout.take().context("Prévia sem resposta.")?;
+    let output = worker.0.stdout.take().context(tr!(preview.no_reply))?;
     let read = tokio::task::spawn_blocking(move || {
         let mut bytes = Vec::new();
         output.take(MAX_PNG_BYTES + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= MAX_PNG_BYTES, "Prévia grande demais.");
+        ensure!(bytes.len() as u64 <= MAX_PNG_BYTES, tr!(preview.too_large));
         decode(&bytes)
     });
     tokio::time::timeout(Duration::from_secs(3), read)
         .await
-        .context("A janela não enviou uma prévia.")??
+        .context(tr!(preview.timeout))??
 }
 
 fn decode(bytes: &[u8]) -> anyhow::Result<image::RgbaImage> {
@@ -61,7 +61,7 @@ fn decode(bytes: &[u8]) -> anyhow::Result<image::RgbaImage> {
             .into_dimensions()?;
     ensure!(
         (1..=320).contains(&width) && (1..=180).contains(&height),
-        "Dimensões de prévia inválidas."
+        tr!(preview.invalid_image_size)
     );
     let mut pixels =
         image::load_from_memory_with_format(bytes, image::ImageFormat::Png)?.into_rgba8();
@@ -81,7 +81,7 @@ fn thumbnail(
 ) -> anyhow::Result<image::RgbaImage> {
     ensure!(
         (1..=16384).contains(&width) && (1..=16384).contains(&height),
-        "Dimensões inválidas."
+        tr!(preview.invalid_frame_size)
     );
     let row = width as usize * 4;
     let required = stride
@@ -89,7 +89,7 @@ fn thumbnail(
         .and_then(|n| n.checked_add(row));
     ensure!(
         stride >= row && required.is_some_and(|n| bytes.len() >= n),
-        "Quadro incompleto."
+        tr!(preview.incomplete_frame)
     );
     struct Bgra<'a> {
         width: u32,
@@ -122,7 +122,7 @@ fn thumbnail(
 
 pub fn worker_main() -> anyhow::Result<()> {
     #[cfg(not(target_os = "windows"))]
-    anyhow::bail!("No Mac, use as prévias do seletor do sistema.");
+    anyhow::bail!(tr!(preview.unsupported));
     #[cfg(target_os = "windows")]
     {
         std::thread::spawn(|| {
@@ -143,19 +143,19 @@ pub fn worker_main() -> anyhow::Result<()> {
         let kind = match std::env::args().nth(2).as_deref() {
             Some("window") => Kind::Window,
             Some("screen") => Kind::Screen,
-            _ => anyhow::bail!("Fonte inválida."),
+            _ => anyhow::bail!(tr!(preview.invalid_source)),
         };
         let id: u64 = std::env::args()
             .nth(3)
-            .context("Fonte não escolhida.")?
+            .context(tr!(preview.no_source))?
             .parse()?;
         let mut capturer = DesktopCapturer::new(DesktopCapturerOptions::new(kind))
-            .context("Prévia indisponível.")?;
+            .context(tr!(preview.unavailable))?;
         let source = capturer
             .get_source_list()
             .into_iter()
             .find(|source| source.id() == id)
-            .context("A janela foi fechada.")?;
+            .context(tr!(preview.window_closed))?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         capturer.start_capture(Some(source), move |frame| {
             let result = match frame {
@@ -167,9 +167,9 @@ pub fn worker_main() -> anyhow::Result<()> {
                         frame.data(),
                     )
                 }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("A prévia falhou."))),
+                .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!(preview.failed)))),
                 Err(CaptureError::Temporary) => return,
-                Err(CaptureError::Permanent) => Err(anyhow::anyhow!("Prévia indisponível.")),
+                Err(CaptureError::Permanent) => Err(anyhow::anyhow!(tr!(preview.unavailable))),
             };
             let _ = sender.try_send(result);
         });
@@ -188,7 +188,7 @@ pub fn worker_main() -> anyhow::Result<()> {
             }
             ensure!(
                 start.elapsed() < Duration::from_millis(1500),
-                "Prévia indisponível."
+                tr!(preview.unavailable)
             );
         }
     }

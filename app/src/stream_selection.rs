@@ -1,20 +1,56 @@
 //! Keep the viewer's chosen publisher across temporary subscription changes.
 use crate::session::{RemoteStream, VideoKind};
-use std::collections::HashSet;
+use livekit::track::VideoQuality;
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 pub const GALLERY_PAGE_SIZE: usize = 4;
+
+/// LiveKit can announce either half of a track replacement first. Remove
+/// stale pixels immediately, but allow a brief gap before signaling a stop.
+#[derive(Default)]
+pub struct ScreenAlerts {
+    pending: HashMap<String, (Instant, String)>,
+}
+
+impl ScreenAlerts {
+    pub fn started(&mut self, screens: &[RemoteStream], owner: &str) -> bool {
+        self.pending.remove(owner).is_none() && !screens.iter().any(|s| s.participant == owner)
+    }
+
+    pub fn remove(&mut self, screens: &mut Vec<RemoteStream>, id: &str, now: Instant) {
+        let Some(index) = screens.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let removed = screens.remove(index);
+        if !screens.iter().any(|s| s.participant == removed.participant) {
+            self.pending
+                .insert(removed.participant, (now, removed.title));
+        }
+    }
+
+    pub fn finished(&mut self, now: Instant) -> Vec<String> {
+        self.pending
+            .extract_if(|_, (at, _)| now.duration_since(*at) >= Duration::from_secs(1))
+            .map(|(_, (_, title))| title)
+            .collect()
+    }
+}
 
 pub fn page_range(page: usize, count: usize) -> std::ops::Range<usize> {
     let start = page.min(count.saturating_sub(1) / GALLERY_PAGE_SIZE) * GALLERY_PAGE_SIZE;
     start..count.min(start + GALLERY_PAGE_SIZE)
 }
 
-/// The first video is the spotlight. Never start additional remote decoders
-/// just because someone else publishes a track.
+/// The same set of tracks can be a gallery or a spotlight with a sidebar.
+/// Include the focus in equality so that switching layouts updates the SFU.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct WatchPlan {
     pub videos: Vec<String>,
     pub audio_owner: Option<String>,
+    spotlight: Option<String>,
 }
 
 impl WatchPlan {
@@ -32,6 +68,26 @@ impl WatchPlan {
             }
         }
         plan
+    }
+
+    pub fn with_spotlight<'a>(
+        focus: Option<&'a str>,
+        sidebar: impl IntoIterator<Item = &'a str>,
+        audio_owner: Option<String>,
+    ) -> Self {
+        let mut plan = Self::new(focus.into_iter().chain(sidebar), audio_owner);
+        plan.spotlight = focus.map(str::to_owned);
+        plan
+    }
+
+    pub fn video_quality(&self, id: &str) -> Option<VideoQuality> {
+        self.contains(id).then(|| {
+            if self.spotlight.as_deref() == Some(id) {
+                VideoQuality::High
+            } else {
+                VideoQuality::Low
+            }
+        })
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -160,6 +216,34 @@ mod tests {
     }
 
     #[test]
+    fn screen_replacement_does_not_announce_a_stop_or_another_start() {
+        let mut alerts = ScreenAlerts::default();
+        let mut screens = vec![screen("b", "bob")];
+        let now = Instant::now();
+        assert!(alerts.started(&screens, "alice"));
+        screens.push(screen("a1", "alice"));
+        // New publication before old removal.
+        assert!(!alerts.started(&screens, "alice"));
+        screens.push(screen("a2", "alice"));
+        alerts.remove(&mut screens, "a1", now);
+        assert!(alerts.finished(now + Duration::from_secs(2)).is_empty());
+        // The SFU can also report a short gap between tracks.
+        alerts.remove(&mut screens, "a2", now);
+        assert!(alerts.finished(now + Duration::from_millis(500)).is_empty());
+        assert!(!alerts.started(&screens, "alice"));
+        screens.push(screen("a3", "alice"));
+        assert!(alerts.finished(now + Duration::from_secs(2)).is_empty());
+        // A real stop still fires, exactly once, independent of other owners.
+        alerts.remove(&mut screens, "a3", now);
+        assert!(alerts.started(&screens, "charlie"));
+        assert_eq!(
+            alerts.finished(now + Duration::from_secs(1)),
+            ["Same display name"]
+        );
+        assert!(alerts.finished(now + Duration::from_secs(2)).is_empty());
+    }
+
+    #[test]
     fn stop_survives_republication_and_other_publishers_until_explicit_play() {
         let mut choice = Selection::default();
         let alice = screen("a", "alice");
@@ -195,6 +279,25 @@ mod tests {
         focus.stop(&camera);
         focus.choose(None);
         assert!(!focus.dismissed(&camera));
+    }
+
+    #[test]
+    fn focus_changes_quality_even_if_the_track_list_and_audio_are_unchanged() {
+        let audio = Some("alice".to_owned());
+        let gallery = WatchPlan::new(["screen", "camera"], audio.clone());
+        let stage = WatchPlan::with_spotlight(Some("screen"), ["camera"], audio.clone());
+        assert_eq!(gallery.videos, stage.videos);
+        assert_ne!(gallery, stage);
+        assert_eq!(gallery.video_quality("screen"), Some(VideoQuality::Low));
+        assert_eq!(stage.video_quality("screen"), Some(VideoQuality::High));
+        assert_eq!(stage.video_quality("camera"), Some(VideoQuality::Low));
+        assert_eq!(stage.video_quality("other"), None);
+        let camera = WatchPlan::with_spotlight(Some("camera"), ["camera", "other"], audio.clone());
+        assert_eq!(camera.video_quality("camera"), Some(VideoQuality::High));
+        assert_eq!(camera.video_quality("other"), Some(VideoQuality::Low));
+        assert_eq!(camera.audio_owner, audio);
+        let sidebar = WatchPlan::with_spotlight(None, ["camera"], None);
+        assert_eq!(sidebar.video_quality("camera"), Some(VideoQuality::Low));
     }
 
     #[test]

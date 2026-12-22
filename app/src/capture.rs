@@ -49,7 +49,7 @@ pub fn sources() -> anyhow::Result<Vec<Source>> {
         // permission without relying on a stale macOS display list.
         return Ok(vec![Source {
             id: None,
-            name: "Escolher uma janela ou tela no sistema".into(),
+            name: tr!(capture.system_picker).into(),
             kind: DesktopCaptureSourceType::Generic,
         }]);
     }
@@ -59,10 +59,10 @@ pub fn sources() -> anyhow::Result<Vec<Source>> {
         DesktopCaptureSourceType::Screen,
     ] {
         let capturer = DesktopCapturer::new(DesktopCapturerOptions::new(kind))
-            .context("Não deu pra listar as janelas. Confira a permissão de captura.")?;
+            .context(tr!(capture.list_permission))?;
         for (index, source) in capturer.get_source_list().into_iter().enumerate() {
             let name = if source.title().is_empty() {
-                format!("Tela {}", index + 1)
+                tr!(capture.screen_number, number = index + 1)
             } else {
                 source.title()
             };
@@ -114,6 +114,9 @@ struct FramePublisher {
 impl FramePublisher {
     fn publish_bgra(&mut self, w: i32, h: i32, stride: u32, data: &[u8]) -> anyhow::Result<()> {
         let started = Instant::now();
+        // Keep an in-flight frame on its original source if the publication
+        // changes while conversion is running.
+        let output = self.output.lock().clone();
         let profile = self.control.profile();
         if !self.cadence.accepts(started, profile.fps) {
             return Ok(());
@@ -129,7 +132,7 @@ impl FramePublisher {
             .source
             .get_or_insert_with(|| NativeVideoSource::new(VideoResolution { width, height }, true));
         // A zero timestamp lets LiveKit use its clock, also used by its keepalive.
-        let output = self.output.lock().clone().unwrap_or_else(|| native.clone());
+        let output = output.as_ref().unwrap_or(native);
         output.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
         self.frames.fetch_add(1, Ordering::Relaxed);
         self.control.prepared(width, height, started.elapsed());
@@ -149,7 +152,7 @@ fn capture_callback(
     let error = match catch_unwind(AssertUnwindSafe(callback)) {
         Ok(Ok(())) => return,
         Ok(Err(error)) => error.to_string(),
-        Err(_) => "A captura falhou ao processar a imagem. Tente compartilhar de novo.".into(),
+        Err(_) => tr!(capture.frame_failed).into(),
     };
     stop.store(true, Ordering::Relaxed);
     tracing::error!("{error}");
@@ -157,6 +160,18 @@ fn capture_callback(
 }
 
 impl Capture {
+    /// Redirect the running capture to a smaller source without reopening the
+    /// system picker. LiveKit reads the source dimensions at publication time.
+    pub fn limit_to_full_hd(&mut self) {
+        self.control.limit_to_full_hd();
+        // Negotiate for the full ceiling even if adaptive capture is currently
+        // sending smaller frames. This keeps the thumbnail after recovery.
+        let size = self.source.video_resolution();
+        let (width, height) = Quality::FullHd30.fit(size.width, size.height);
+        self.source = NativeVideoSource::new(VideoResolution { width, height }, true);
+        *self.output.lock() = Some(self.source.clone());
+    }
+
     /// Commit a prepared capture to the existing published track. Preparation
     /// uses a separate source, so canceling never changes what viewers receive.
     pub fn replace(&mut self, previous: &Self) {
@@ -190,16 +205,15 @@ impl Capture {
                     let window = window::Target::for_source(&choice)?;
                     let mut options = DesktopCapturerOptions::new(choice.kind);
                     options.set_include_cursor(true);
-                    let mut capturer = DesktopCapturer::new(options).context(
-                        "Não deu pra iniciar a captura. Confira a permissão de gravação de tela.",
-                    )?;
+                    let mut capturer =
+                        DesktopCapturer::new(options).context(tr!(capture.start_failed))?;
                     let source = if let Some(id) = choice.id {
                         Some(
                             capturer
                                 .get_source_list()
                                 .into_iter()
                                 .find(|s| s.id() == id)
-                                .context("A janela foi fechada. Escolha outra janela.")?,
+                                .context(tr!(capture.window_closed))?,
                         )
                     } else {
                         None
@@ -224,9 +238,7 @@ impl Capture {
                             let frame = match result {
                                 Ok(frame) => frame,
                                 Err(CaptureError::Temporary) => return Ok(()),
-                                Err(CaptureError::Permanent) => bail!(
-                                    "A captura terminou. Escolha a janela de novo pra continuar."
-                                ),
+                                Err(CaptureError::Permanent) => bail!(tr!(capture.ended)),
                             };
                             publisher.publish_bgra(
                                 frame.width(),
@@ -266,12 +278,8 @@ impl Capture {
             })?;
         let source = match tokio::time::timeout(Duration::from_secs(45), ready_rx).await {
             Ok(Ok(source)) => source,
-            Ok(Err(_)) => bail!(
-                "Não deu pra capturar. Confira a permissão de gravação de tela e escolha uma janela."
-            ),
-            Err(_) => bail!(
-                "Nenhuma imagem chegou. Escolha uma fonte e confira a permissão de gravação de tela."
-            ),
+            Ok(Err(_)) => bail!(tr!(capture.permission_required)),
+            Err(_) => bail!(tr!(capture.timeout)),
         };
         // Disarm cancellation only after the owner has been constructed.
         let capture = Self {
@@ -287,8 +295,63 @@ impl Capture {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn prepared(quality: Quality, width: i32, height: i32) -> (FramePublisher, Capture) {
+        let output = Arc::new(parking_lot::Mutex::new(None));
+        let frames = Arc::new(AtomicU64::new(0));
+        let mut publisher = FramePublisher {
+            runtime: tokio::runtime::Handle::current(),
+            control: crate::adaptive::Control::new(quality),
+            cadence: crate::adaptive::Cadence::default(),
+            source: None,
+            frames: frames.clone(),
+            ready: None,
+            converter: convert::Converter::default(),
+            output: output.clone(),
+        };
+        let pixels = vec![255; (width * height * 4) as usize];
+        publisher
+            .publish_bgra(width, height, width as u32 * 4, &pixels)
+            .unwrap();
+        let capture = Capture {
+            source: publisher.source.clone().unwrap(),
+            frames,
+            control: publisher.control.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            output,
+        };
+        (publisher, capture)
+    }
+
+    // Keep feeding the capture callback, including after the session redirects
+    // it to a new source. No desktop capturer or system picker is opened.
+    pub(crate) fn synthetic_screen(quality: Quality, width: i32, height: i32) -> Capture {
+        let (mut publisher, capture) = prepared(quality, width, height);
+        let stop = capture.stop.clone();
+        tokio::spawn(async move {
+            let mut pixels = vec![180; (width * height * 4) as usize];
+            let mut tick =
+                tokio::time::interval(Duration::from_secs_f64(1. / quality.fps() as f64));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Give the encoder motion at the selected cadence. A solid color
+            // can leave bandwidth estimation stalled on the thumbnail.
+            let stripe = width as usize * 4 * 12;
+            let mut offset = 0;
+            while !stop.load(Ordering::Relaxed) {
+                tick.tick().await;
+                let end = (offset + stripe).min(pixels.len());
+                pixels[offset..end].fill(48);
+                publisher
+                    .publish_bgra(width, height, width as u32 * 4, &pixels)
+                    .unwrap();
+                pixels[offset..end].fill(180);
+                offset = end % pixels.len();
+            }
+        });
+        capture
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prepared_capture_does_not_replace_video_until_committed() {
@@ -300,36 +363,13 @@ mod tests {
                 video_stream::native::NativeVideoStream,
             },
         };
-        fn prepared() -> (FramePublisher, Capture) {
-            let output = Arc::new(parking_lot::Mutex::new(None));
-            let frames = Arc::new(AtomicU64::new(0));
-            let mut publisher = FramePublisher {
-                runtime: tokio::runtime::Handle::current(),
-                control: crate::adaptive::Control::new(Quality::FullHd30),
-                cadence: crate::adaptive::Cadence::default(),
-                source: None,
-                frames: frames.clone(),
-                ready: None,
-                converter: convert::Converter::default(),
-                output: output.clone(),
-            };
-            publisher.publish_bgra(32, 32, 128, &[255; 4096]).unwrap();
-            let capture = Capture {
-                source: publisher.source.clone().unwrap(),
-                frames,
-                control: publisher.control.clone(),
-                stop: Arc::new(AtomicBool::new(false)),
-                output,
-            };
-            (publisher, capture)
-        }
-        let (mut original, current) = prepared();
+        let (mut original, current) = prepared(Quality::FullHd30, 32, 32);
         let track = LocalVideoTrack::create_video_track(
             "Synthetic switch",
             RtcVideoSource::Native(current.source.clone()),
         );
         let mut frames = NativeVideoStream::new(track.rtc_track());
-        let (_, canceled) = prepared();
+        let (_, canceled) = prepared(Quality::FullHd30, 32, 32);
         drop(canceled);
         assert!(!current.stop.load(Ordering::Relaxed));
         original.cadence = crate::adaptive::Cadence::default();
@@ -340,7 +380,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let (mut next, mut replacement) = prepared();
+        let (mut next, mut replacement) = prepared(Quality::FullHd30, 32, 32);
         replacement.replace(&current);
         assert!(current.stop.load(Ordering::Relaxed));
         drop(current);
@@ -367,6 +407,39 @@ mod tests {
         })
         .await
         .expect("Existing published source did not receive the replacement pixels");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn room_limit_redirects_live_quad_hd_frames_without_reopening_capture() {
+        use futures_util::StreamExt;
+        use livekit::{
+            track::LocalVideoTrack,
+            webrtc::{video_source::RtcVideoSource, video_stream::native::NativeVideoStream},
+        };
+        let (mut callback, mut capture) = prepared(Quality::QuadHd30, 2560, 1440);
+        let initial = capture.source.video_resolution();
+        assert_eq!((initial.width, initial.height), (2560, 1440));
+        capture.limit_to_full_hd();
+        assert_eq!(capture.control.ceiling(), Quality::FullHd30);
+        assert!(!capture.stop.load(Ordering::Relaxed));
+        let size = capture.source.video_resolution();
+        assert_eq!((size.width, size.height), (1920, 1080));
+
+        let track = LocalVideoTrack::create_video_track(
+            "Synthetic room limit",
+            RtcVideoSource::Native(capture.source.clone()),
+        );
+        let mut frames = NativeVideoStream::new(track.rtc_track());
+        callback.cadence = crate::adaptive::Cadence::default();
+        callback
+            .publish_bgra(2560, 1440, 2560 * 4, &vec![64; 2560 * 1440 * 4])
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(3), frames.next())
+            .await
+            .expect("Running capture did not reach the new track")
+            .unwrap();
+        assert_eq!((frame.buffer.width(), frame.buffer.height()), (1920, 1080));
+        assert_eq!(capture.frames.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -398,10 +471,10 @@ mod tests {
         // The same callback reads its controller on every frame. Change its
         // profile without replacing the NativeVideoSource or track.
         // libwebrtc aligns delivered dimensions to four pixels; I420 preparation
-        // only needs two, so the prepared heights 534/802 become 532/800 here.
+        // only needs two, so the prepared 1482×620 and 2224×930 round down.
         for (quality, expected) in [
-            (Quality::Hd60, (1280, 532)),
-            (Quality::FullHd60, (1920, 800)),
+            (Quality::Hd60, (1480, 620)),
+            (Quality::FullHd60, (2224, 928)),
         ] {
             publisher.control = crate::adaptive::Control::new(quality);
             publisher.cadence = crate::adaptive::Cadence::default();

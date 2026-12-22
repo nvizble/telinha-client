@@ -2,6 +2,8 @@
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
 )]
+#[macro_use]
+mod locale;
 mod account;
 mod adaptive;
 mod app_icon;
