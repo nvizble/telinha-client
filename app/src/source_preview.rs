@@ -122,7 +122,7 @@ fn thumbnail(
 
 pub fn worker_main() -> anyhow::Result<()> {
     #[cfg(not(target_os = "windows"))]
-    anyhow::bail!("No Mac, use as prévias do seletor do sistema.");
+    anyhow::bail!("A prévia por aplicativo não está disponível neste sistema.");
     #[cfg(target_os = "windows")]
     {
         std::thread::spawn(|| {

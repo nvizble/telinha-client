@@ -1,6 +1,6 @@
 # Telinha — cliente desktop
 
-Cliente nativo de compartilhamento de tela e webcam para Windows e macOS,
+Cliente nativo de compartilhamento de tela e webcam para Windows, macOS e Linux (experimental),
 feito em Rust com GPUI e LiveKit. Várias pessoas podem transmitir ao mesmo
 tempo; a conversa por voz continua no Discord.
 
@@ -71,8 +71,9 @@ clang 21 ou posterior, exigido pelo SDK WebRTC. O Ubuntu 24.04 traz uma versão
 mais antiga; use o repositório oficial do LLVM:
 
 ```sh
-sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/keyrings/apt.llvm.org.asc
+echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm.list
 sudo apt-get update
 sudo apt-get install build-essential pkg-config clang-21 libclang-21-dev \
   libglib2.0-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev
@@ -88,7 +89,8 @@ cargo build --locked --release -p telinha
 ./target/release/telinha
 ```
 
-O suporte cobre Wayland e X11. O compartilhamento envia somente vídeo, sem áudio.
+No Wayland, escolha a fonte pelo portal do sistema. No X11, o app lista janelas e
+telas sem prévias. O compartilhamento envia somente vídeo, sem áudio.
 Ainda não há pacote, registro do protocolo `telinha://` nem atualização automática.
 
 No primeiro build, o Cargo baixa dependências e o SDK nativo WebRTC. Reserve

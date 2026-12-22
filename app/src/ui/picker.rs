@@ -45,8 +45,10 @@ impl Telinha {
             .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
                 if crate::capture::uses_system_picker() {
                     "Escolha a qualidade. O sistema cuida da seleção da janela ou tela."
-                } else {
+                } else if cfg!(target_os = "windows") {
                     "Escolha uma janela ou tela. O áudio você decide ao lado."
+                } else {
+                    "Escolha uma janela ou tela e a qualidade do vídeo."
                 },
             ));
 

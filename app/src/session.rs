@@ -299,8 +299,10 @@ impl Backend {
                                     let mut previews =
                                         futures_util::stream::iter(sources.into_iter().enumerate())
                                             .map(|(index, source)| async move {
-                                                let image = if index
-                                                    < crate::source_preview::MAX_PREVIEWS
+                                                // X11 lists source IDs, but the snapshot
+                                                // worker is only implemented on Windows.
+                                                let image = if cfg!(target_os = "windows")
+                                                    && index < crate::source_preview::MAX_PREVIEWS
                                                     && source.id.is_some()
                                                 {
                                                     crate::source_preview::snapshot(source)
