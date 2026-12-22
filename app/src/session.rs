@@ -74,7 +74,7 @@ pub enum Event {
     StreamAdded(RemoteStream),
     StreamPaused(String),
     StreamRemoved(String),
-    StreamSound(crate::sounds::Cue),
+    ScreenStarted(String),
     Publishing(Option<(String, Quality)>),
     ScreenLimited,
     CaptureFps(u64),
@@ -967,16 +967,6 @@ async fn connected(
                 ) {
                     enforce_room_limit(room, &mut sharing, &events, &media.preview).await;
                 }
-                // Publication events describe actual starts/stops. Subscription
-                // changes also happen on reconnect and must not repeat the cue.
-                let sound = match &event {
-                    Some(RoomEvent::TrackPublished { publication, .. })
-                        if publication.source() == TrackSource::Screenshare => Some(crate::sounds::Cue::Started),
-                    Some(RoomEvent::TrackUnpublished { publication, .. })
-                        if publication.source() == TrackSource::Screenshare => Some(crate::sounds::Cue::Stopped),
-                    _ => None,
-                };
-                if let Some(sound) = sound { events.send(Event::StreamSound(sound)); }
                 match event {
                     Some(RoomEvent::Connected { participants_with_tracks }) => {
                         for (peer, publications) in participants_with_tracks {
@@ -985,6 +975,10 @@ async fn connected(
                         apply_subscriptions(room, &watching.borrow());
                     }
                     Some(RoomEvent::TrackPublished { publication, participant }) => {
+                        // Initial discovery and resubscription must stay silent.
+                        if publication.source() == TrackSource::Screenshare {
+                            events.send(Event::ScreenStarted(participant.identity().to_string()));
+                        }
                         announce(&publication, &participant, &events);
                         apply_subscriptions(room, &watching.borrow());
                         events.send(participants_event(room));

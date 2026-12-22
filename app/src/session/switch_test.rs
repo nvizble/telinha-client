@@ -61,7 +61,11 @@ async fn check_screen(
         .media
         .watching
         .send_replace(WatchPlan::with_spotlight(Some(&sid), [], None));
-    timeout(Duration::from_secs(12), async {
+    let began = Instant::now();
+    // The SFU can begin on the thumbnail while WebRTC estimates bandwidth.
+    // Require a full-size decoded frame even when the sender already reports
+    // both layers as active.
+    timeout(Duration::from_secs(30), async {
         loop {
             if viewer
                 .media
@@ -83,11 +87,16 @@ async fn check_screen(
             .lock()
             .as_ref()
             .map(|p| (p.width, p.height));
-        format!("Expected {size:?} at {quality:?}, received {actual:?}")
+        let layers = match screen.track() {
+            Some(LocalTrack::Video(track)) => track.publishing_layers(),
+            _ => Vec::new(),
+        };
+        format!("Expected {size:?} at {quality:?}, received {actual:?}, layers {layers:?}")
     })?;
     println!(
-        "Verified encrypted {size:?} with {} and a {bitrate} bit/s sender limit",
-        quality.label()
+        "Verified encrypted {size:?} with {} and a {bitrate} bit/s sender limit after {:?}",
+        quality.label(),
+        began.elapsed()
     );
     Ok(sid)
 }
@@ -101,6 +110,32 @@ async fn switching_quality_and_fifth_connection_update_the_live_publication() ->
     let mut workers = tokio::task::JoinSet::new();
     let room = guest(&server, &code, &mut workers).await?;
     let viewer = Backend::start(server.clone());
+    let viewer_events = viewer.events.clone();
+    let first_stop = tokio::spawn(async move {
+        let mut screens = Vec::new();
+        let mut alerts = crate::stream_selection::ScreenAlerts::default();
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        let mut removed = String::new();
+        loop {
+            tokio::select! {
+                event = viewer_events.recv() => match event.unwrap().event {
+                    Event::ScreenStarted(owner) => {
+                        let start = alerts.started(&screens, &owner);
+                        assert!(!start || removed.is_empty(), "A screen switch repeated the start cue");
+                    }
+                    Event::StreamAdded(stream) if stream.kind == VideoKind::Screen => screens.push(stream),
+                    Event::StreamRemoved(id) => {
+                        alerts.remove(&mut screens, &id, Instant::now());
+                        removed = id;
+                    }
+                    _ => {}
+                },
+                _ = tick.tick() => if !alerts.finished(Instant::now()).is_empty() {
+                    return removed;
+                },
+            }
+        }
+    });
     viewer.commands.send(Command::Connect {
         generation: 1,
         code: code.clone(),
@@ -178,14 +213,18 @@ async fn switching_quality_and_fifth_connection_update_the_live_publication() ->
         }
     }
     assert!(matches!(receiver.try_recv()?.event, Event::ScreenLimited));
-    assert_ne!(
-        check_screen(&room, &viewer, Quality::FullHd30, (1920, 1080)).await?,
-        previous
-    );
+    let final_screen = check_screen(&room, &viewer, Quality::FullHd30, (1920, 1080)).await?;
+    assert_ne!(final_screen, previous);
     assert!(
         room.local_participant()
             .track_publications()
             .contains_key(&webcam.sid())
+    );
+    unpublish(&room, &mut sharing, &events).await;
+    let stopped = timeout(Duration::from_secs(5), first_stop).await??;
+    assert_eq!(
+        stopped, final_screen,
+        "The viewer announced a stop during a switch"
     );
     viewer.commands.send(Command::Leave)?;
     for guest in extra {

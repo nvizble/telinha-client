@@ -1,9 +1,43 @@
 //! Keep the viewer's chosen publisher across temporary subscription changes.
 use crate::session::{RemoteStream, VideoKind};
 use livekit::track::VideoQuality;
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 pub const GALLERY_PAGE_SIZE: usize = 4;
+
+/// LiveKit can announce either half of a track replacement first. Remove
+/// stale pixels immediately, but allow a brief gap before signaling a stop.
+#[derive(Default)]
+pub struct ScreenAlerts {
+    pending: HashMap<String, (Instant, String)>,
+}
+
+impl ScreenAlerts {
+    pub fn started(&mut self, screens: &[RemoteStream], owner: &str) -> bool {
+        self.pending.remove(owner).is_none() && !screens.iter().any(|s| s.participant == owner)
+    }
+
+    pub fn remove(&mut self, screens: &mut Vec<RemoteStream>, id: &str, now: Instant) {
+        let Some(index) = screens.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let removed = screens.remove(index);
+        if !screens.iter().any(|s| s.participant == removed.participant) {
+            self.pending
+                .insert(removed.participant, (now, removed.title));
+        }
+    }
+
+    pub fn finished(&mut self, now: Instant) -> Vec<String> {
+        self.pending
+            .extract_if(|_, (at, _)| now.duration_since(*at) >= Duration::from_secs(1))
+            .map(|(_, (_, title))| title)
+            .collect()
+    }
+}
 
 pub fn page_range(page: usize, count: usize) -> std::ops::Range<usize> {
     let start = page.min(count.saturating_sub(1) / GALLERY_PAGE_SIZE) * GALLERY_PAGE_SIZE;
@@ -179,6 +213,34 @@ mod tests {
             avatar_url: None,
             kind: VideoKind::Screen,
         }
+    }
+
+    #[test]
+    fn screen_replacement_does_not_announce_a_stop_or_another_start() {
+        let mut alerts = ScreenAlerts::default();
+        let mut screens = vec![screen("b", "bob")];
+        let now = Instant::now();
+        assert!(alerts.started(&screens, "alice"));
+        screens.push(screen("a1", "alice"));
+        // New publication before old removal.
+        assert!(!alerts.started(&screens, "alice"));
+        screens.push(screen("a2", "alice"));
+        alerts.remove(&mut screens, "a1", now);
+        assert!(alerts.finished(now + Duration::from_secs(2)).is_empty());
+        // The SFU can also report a short gap between tracks.
+        alerts.remove(&mut screens, "a2", now);
+        assert!(alerts.finished(now + Duration::from_millis(500)).is_empty());
+        assert!(!alerts.started(&screens, "alice"));
+        screens.push(screen("a3", "alice"));
+        assert!(alerts.finished(now + Duration::from_secs(2)).is_empty());
+        // A real stop still fires, exactly once, independent of other owners.
+        alerts.remove(&mut screens, "a3", now);
+        assert!(alerts.started(&screens, "charlie"));
+        assert_eq!(
+            alerts.finished(now + Duration::from_secs(1)),
+            ["Same display name"]
+        );
+        assert!(alerts.finished(now + Duration::from_secs(2)).is_empty());
     }
 
     #[test]

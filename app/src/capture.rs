@@ -331,14 +331,23 @@ pub(crate) mod tests {
         let (mut publisher, capture) = prepared(quality, width, height);
         let stop = capture.stop.clone();
         tokio::spawn(async move {
-            let pixels = vec![180; (width * height * 4) as usize];
-            let mut tick = tokio::time::interval(Duration::from_millis(33));
+            let mut pixels = vec![180; (width * height * 4) as usize];
+            let mut tick =
+                tokio::time::interval(Duration::from_secs_f64(1. / quality.fps() as f64));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Give the encoder motion at the selected cadence. A solid color
+            // can leave bandwidth estimation stalled on the thumbnail.
+            let stripe = width as usize * 4 * 12;
+            let mut offset = 0;
             while !stop.load(Ordering::Relaxed) {
                 tick.tick().await;
+                let end = (offset + stripe).min(pixels.len());
+                pixels[offset..end].fill(48);
                 publisher
                     .publish_bgra(width, height, width as u32 * 4, &pixels)
                     .unwrap();
+                pixels[offset..end].fill(180);
+                offset = end % pixels.len();
             }
         });
         capture

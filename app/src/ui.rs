@@ -78,6 +78,7 @@ pub struct Telinha {
     participants_open: bool,
     streams: Vec<RemoteStream>,
     stream_selection: crate::stream_selection::Selection,
+    screen_alerts: crate::stream_selection::ScreenAlerts,
     gallery: bool,
     gallery_page: usize,
     screen_images: HashMap<String, Arc<RenderImage>>,
@@ -177,6 +178,7 @@ impl Telinha {
             participants_open: false,
             streams: vec![],
             stream_selection: crate::stream_selection::Selection::default(),
+            screen_alerts: Default::default(),
             gallery: false,
             gallery_page: 0,
             screen_images: HashMap::new(),
@@ -448,6 +450,7 @@ impl Telinha {
                     self.close_source_picker(cx);
                     self.reconnecting = false;
                     self.streams.clear();
+                    self.screen_alerts = Default::default();
                     self.reset_cameras(cx);
                     self.select_stream(None, cx);
                 }
@@ -457,7 +460,10 @@ impl Telinha {
                     self.loading_sources = false;
                 }
                 Event::Notice(message) => self.toast(message),
-                Event::Reconnecting(value) => self.reconnecting = value,
+                Event::Reconnecting(value) => {
+                    self.reconnecting = value;
+                    self.screen_alerts = Default::default();
+                }
                 Event::Participants {
                     people,
                     connections,
@@ -579,18 +585,17 @@ impl Telinha {
                     self.cameras.retain(|s| s.id != id);
                     self.drop_camera_image(&id, cx);
                     let selected = self.stream_selection.removed(&id);
-                    if let Some(removed) = self.streams.iter().find(|s| s.id == id) {
-                        self.toast(tr!(stage.stopped, title = removed.title));
-                    }
-                    self.streams.retain(|s| s.id != id);
+                    self.screen_alerts
+                        .remove(&mut self.streams, &id, Instant::now());
                     if selected {
                         self.stream_selection.recover(&self.streams, &id);
                         self.sync_stream_selection(cx);
                     }
                 }
-                Event::StreamSound(cue) => {
-                    if !self.reconnecting {
-                        sounds::play(cue, self.backend.volume.clone());
+                Event::ScreenStarted(participant) => {
+                    if !self.reconnecting && self.screen_alerts.started(&self.streams, &participant)
+                    {
+                        sounds::play(Cue::Started, self.backend.volume.clone());
                     }
                 }
                 Event::Publishing(publication) => {
@@ -687,6 +692,13 @@ impl Telinha {
                 )
             {
                 self.connect_call(call, cx);
+                changed = true;
+            }
+        }
+        if !self.reconnecting {
+            for title in self.screen_alerts.finished(Instant::now()) {
+                sounds::play(Cue::Stopped, self.backend.volume.clone());
+                self.toast(tr!(stage.stopped, title = title));
                 changed = true;
             }
         }
@@ -843,6 +855,7 @@ impl Telinha {
         self.guest_prompt = None;
         self.account_menu_open = false;
         self.streams.clear();
+        self.screen_alerts = Default::default();
         self.reset_cameras(cx);
         self.select_stream(None, cx);
         self.input = code.as_str().to_owned();
@@ -897,6 +910,7 @@ impl Telinha {
         self.starting = false;
         self.error = None;
         self.streams.clear();
+        self.screen_alerts = Default::default();
         self.reset_cameras(cx);
         self.reconnecting = false;
         self.select_stream(None, cx);
