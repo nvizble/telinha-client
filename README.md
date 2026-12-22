@@ -155,6 +155,11 @@ ficam de fora. Se o Discord estiver em uma aba, escolha o jogo como fonte.
 A captura por processo não separa abas de navegador.
 
 **Qualidade máxima** define o limite da transmissão. O padrão é 1080p a 30 fps.
+Para mudar com a transmissão no ar, clique em **Qualidade** ao lado de
+**NO AR** e escolha o novo limite. A tela ou janela continua a mesma, sem
+abrir o seletor do sistema. A webcam, o áudio e a prévia local continuam ativos
+se já estavam ligados. A primeira linha do botão mostra o limite escolhido.
+A segunda mostra a resolução e a taxa de quadros atuais.
 O WebRTC controla o bitrate. Sob carga ou limitação de rede, o app reduz os
 quadros por segundo e a resolução na mesma faixa cifrada e recupera a qualidade
 gradualmente. Para telas ultrawide, o limite considera o total de pixels.
@@ -171,7 +176,7 @@ em 2714×762. O encoder pode arredondar essas dimensões.
 A opção de 1440p fica disponível em salas de até quatro conexões, incluindo quem transmite.
 Dois dispositivos da mesma pessoa contam separadamente. Se entrar uma quinta
 conexão, a tela passa para 1080p a 30 fps. Para voltar a 1440p depois que a
-sala diminuir, selecione a opção em **Trocar tela**.
+sala diminuir, selecione a opção em **Qualidade**.
 
 No Windows, **Desktop** mistura o áudio dos aplicativos com sessões de saída, incluindo programas abertos depois de começar a transmissão. Discord nativo, suas variantes e Telinha ficam excluídos; árvores sobrepostas não duplicam o volume. Não captura microfone, sons de sistema sem processo associado ou aplicativos protegidos/inacessíveis, nem faz fallback para áudio global sem filtros. Discord em uma aba não pode ser separado do mesmo navegador: use **Outro app** e escolha o jogo. **Da janela**, **Outro app** e **Sem áudio** continuam disponíveis. O Mac mantém captura de vídeo e reprodução de áudio recebido.
 

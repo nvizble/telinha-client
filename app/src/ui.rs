@@ -51,6 +51,13 @@ enum Connection {
     Connected,
 }
 
+#[derive(PartialEq)]
+enum QualityMenu {
+    Closed,
+    Open,
+    Changing,
+}
+
 pub struct Telinha {
     backend: Backend,
     app_icon: crate::app_icon::State,
@@ -109,6 +116,7 @@ pub struct Telinha {
     source_preview_done: HashSet<usize>,
     quality: Quality,
     picker_quality: Quality,
+    quality_menu: QualityMenu,
     quality_status: Option<crate::adaptive::Status>,
     audio_sources: Vec<crate::audio::Application>,
     audio_selection: audio_selection::Selection,
@@ -209,6 +217,7 @@ impl Telinha {
             source_preview_done: HashSet::new(),
             quality: Quality::FullHd30,
             picker_quality: Quality::FullHd30,
+            quality_menu: QualityMenu::Closed,
             quality_status: None,
             audio_sources: vec![],
             sharing_audio: audio_selection::Selection::Off,
@@ -462,6 +471,7 @@ impl Telinha {
                 Event::Notice(message) => self.toast(message),
                 Event::Reconnecting(value) => {
                     self.reconnecting = value;
+                    self.close_quality_menu();
                     self.screen_alerts = Default::default();
                 }
                 Event::Participants {
@@ -611,6 +621,17 @@ impl Telinha {
                     self.sync_preview_enabled();
                     if had_preview && !self.local_preview {
                         self.sync_stream_selection(cx);
+                    }
+                }
+                Event::QualityChanged(result) => {
+                    self.quality_menu = QualityMenu::Closed;
+                    match result {
+                        Ok(quality) => {
+                            self.quality = quality;
+                            self.quality_status = None;
+                            self.toast(tr!(stage.quality_changed, quality = quality.label()));
+                        }
+                        Err(error) => self.error = Some(error),
                     }
                 }
                 Event::ScreenLimited => {
@@ -771,6 +792,7 @@ impl Telinha {
         }
         if self.fullscreen
             && self.controls_visible
+            && self.quality_menu == QualityMenu::Closed
             && !self.dragging_volume
             && self.mouse_at.elapsed() >= Duration::from_secs(2)
         {
@@ -918,6 +940,7 @@ impl Telinha {
     }
     fn set_publishing(&mut self, name: Option<String>) {
         self.quality_status = None;
+        self.quality_menu = QualityMenu::Closed;
         if name.is_none() {
             self.local_preview = false;
             self.backend.media.preview.set_enabled(false);
@@ -1051,10 +1074,42 @@ impl Telinha {
         self.audio_search.clear();
         self.audio_selection_warning = None;
     }
-    fn choose_source(&mut self, cx: &mut Context<Self>) {
-        if self.starting {
+    fn close_quality_menu(&mut self) {
+        if self.quality_menu == QualityMenu::Open {
+            self.quality_menu = QualityMenu::Closed;
+        }
+    }
+
+    fn select_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        if self.starting || quality.for_room(self.room_connections) != quality {
             return;
         }
+        if self.picker {
+            self.picker_quality = quality;
+        } else if self.quality_menu == QualityMenu::Open && self.publishing.is_some() {
+            self.close_quality_menu();
+            if !self.reconnecting && quality != self.quality {
+                self.error = None;
+                if self
+                    .backend
+                    .commands
+                    .send(Command::SetQuality(quality))
+                    .is_ok()
+                {
+                    self.quality_menu = QualityMenu::Changing;
+                } else {
+                    self.error = Some(tr!(session.disconnected).into());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn choose_source(&mut self, cx: &mut Context<Self>) {
+        if self.starting || self.quality_menu == QualityMenu::Changing {
+            return;
+        }
+        self.close_quality_menu();
         if self.picker {
             self.clear_source_previews(cx);
             self.refreshing_sources = true;
@@ -1247,7 +1302,9 @@ impl Telinha {
         }
         let key = &event.keystroke;
         if key.key == "escape" {
-            if self.participants_open {
+            if self.quality_menu == QualityMenu::Open {
+                self.close_quality_menu();
+            } else if self.participants_open {
                 self.participants_open = false;
             } else if self.account_menu_open {
                 self.account_menu_open = false;
@@ -1431,6 +1488,7 @@ impl Telinha {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.participants_open = false;
+                        this.close_quality_menu();
                         this.account_menu_open = !this.account_menu_open;
                         cx.notify();
                     }))
@@ -1782,7 +1840,12 @@ impl Render for Telinha {
                         this.ghost_visible = true;
                         cx.notify();
                     }
-                    if this.account_menu_open || this.participants_open || this.audio_apps_open {
+                    if this.account_menu_open
+                        || this.participants_open
+                        || this.audio_apps_open
+                        || this.quality_menu == QualityMenu::Open
+                    {
+                        this.close_quality_menu();
                         this.account_menu_open = false;
                         this.participants_open = false;
                         this.audio_apps_open = false;
@@ -1918,6 +1981,7 @@ impl Render for Telinha {
             && !self.fullscreen
             && !self.picker
             && !self.camera_picker
+            && self.quality_menu == QualityMenu::Closed
             && !self.reconnecting
             && self.guest_prompt.is_none()
             && self.feedback_dialog.is_none()

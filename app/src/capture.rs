@@ -81,8 +81,28 @@ pub struct Capture {
     pub frames: Arc<AtomicU64>,
     pub control: crate::adaptive::Control,
     stop: Arc<AtomicBool>,
-    output: Arc<parking_lot::Mutex<Option<NativeVideoSource>>>,
+    output: Arc<parking_lot::Mutex<FrameOutput>>,
 }
+
+// The native thread and its callback read the same destination and cadence.
+// A new publication gets its own controller so a late stats sample or frame
+// from the old publication cannot change the new profile.
+struct FrameOutput {
+    source: Option<NativeVideoSource>,
+    control: crate::adaptive::Control,
+    input_size: (u32, u32),
+}
+
+impl FrameOutput {
+    fn shared(control: crate::adaptive::Control) -> Arc<parking_lot::Mutex<Self>> {
+        Arc::new(parking_lot::Mutex::new(Self {
+            source: None,
+            control,
+            input_size: (0, 0),
+        }))
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -102,13 +122,11 @@ impl Drop for StopOnDrop {
 // Keep the frame pipeline separate so it can also be exercised without screen access.
 struct FramePublisher {
     runtime: tokio::runtime::Handle,
-    control: crate::adaptive::Control,
     cadence: crate::adaptive::Cadence,
-    source: Option<NativeVideoSource>,
     frames: Arc<AtomicU64>,
     ready: Option<tokio::sync::oneshot::Sender<NativeVideoSource>>,
     converter: convert::Converter,
-    output: Arc<parking_lot::Mutex<Option<NativeVideoSource>>>,
+    output: Arc<parking_lot::Mutex<FrameOutput>>,
 }
 
 impl FramePublisher {
@@ -116,8 +134,11 @@ impl FramePublisher {
         let started = Instant::now();
         // Keep an in-flight frame on its original source if the publication
         // changes while conversion is running.
-        let output = self.output.lock().clone();
-        let profile = self.control.profile();
+        let (source, control) = {
+            let output = self.output.lock();
+            (output.source.clone(), output.control.clone())
+        };
+        let profile = control.profile();
         if !self.cadence.accepts(started, profile.fps) {
             return Ok(());
         }
@@ -128,16 +149,22 @@ impl FramePublisher {
         // Enter on the actual callback thread, not only on the spawning thread.
         let _runtime = self.runtime.enter();
         let (width, height) = (buffer.width(), buffer.height());
-        let native = self
-            .source
-            .get_or_insert_with(|| NativeVideoSource::new(VideoResolution { width, height }, true));
+        let native = {
+            let mut output = self.output.lock();
+            // Keep the unscaled size for upgrades, including after a resize.
+            output.input_size = (w as u32, h as u32);
+            source.unwrap_or_else(|| {
+                let source = NativeVideoSource::new(VideoResolution { width, height }, true);
+                output.source = Some(source.clone());
+                source
+            })
+        };
         // A zero timestamp lets LiveKit use its clock, also used by its keepalive.
-        let output = output.as_ref().unwrap_or(native);
-        output.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+        native.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
         self.frames.fetch_add(1, Ordering::Relaxed);
-        self.control.prepared(width, height, started.elapsed());
+        control.prepared(width, height, started.elapsed());
         if let Some(tx) = self.ready.take() {
-            let _ = tx.send(native.clone());
+            let _ = tx.send(native);
         }
         Ok(())
     }
@@ -160,16 +187,32 @@ fn capture_callback(
 }
 
 impl Capture {
+    /// Prepare the sender dimensions without disturbing the running capture.
+    pub fn source_for(&self, quality: Quality) -> NativeVideoSource {
+        let (w, h) = self.output.lock().input_size;
+        let (width, height) = quality.fit(w, h);
+        NativeVideoSource::new(VideoResolution { width, height }, true)
+    }
+
+    pub fn set_quality(&mut self, quality: Quality, source: NativeVideoSource) {
+        self.control = crate::adaptive::Control::new(quality);
+        self.redirect(source);
+    }
+
+    fn redirect(&mut self, source: NativeVideoSource) {
+        let mut output = self.output.lock();
+        output.source = Some(source.clone());
+        output.control = self.control.clone();
+        self.source = source;
+    }
+
     /// Redirect the running capture to a smaller source without reopening the
     /// system picker. LiveKit reads the source dimensions at publication time.
     pub fn limit_to_full_hd(&mut self) {
         self.control.limit_to_full_hd();
         // Negotiate for the full ceiling even if adaptive capture is currently
         // sending smaller frames. This keeps the thumbnail after recovery.
-        let size = self.source.video_resolution();
-        let (width, height) = Quality::FullHd30.fit(size.width, size.height);
-        self.source = NativeVideoSource::new(VideoResolution { width, height }, true);
-        *self.output.lock() = Some(self.source.clone());
+        self.redirect(self.source_for(Quality::FullHd30));
     }
 
     /// Commit a prepared capture to the existing published track. Preparation
@@ -177,8 +220,7 @@ impl Capture {
     pub fn replace(&mut self, previous: &Self) {
         self.control.preserve_profile(&previous.control);
         previous.stop.store(true, Ordering::Relaxed);
-        self.source = previous.source.clone();
-        *self.output.lock() = Some(self.source.clone());
+        self.redirect(previous.source.clone());
     }
 
     pub async fn start(
@@ -190,8 +232,7 @@ impl Capture {
         let mut guard = StopOnDrop(Some(stop.clone()));
         let frames = Arc::new(AtomicU64::new(0));
         let control = crate::adaptive::Control::new(quality);
-        let thread_control = control.clone();
-        let output = Arc::new(parking_lot::Mutex::new(None));
+        let output = FrameOutput::shared(control.clone());
         let thread_output = output.clone();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let thread_stop = stop.clone();
@@ -221,13 +262,11 @@ impl Capture {
                     let callback_stop = thread_stop.clone();
                     let mut publisher = FramePublisher {
                         runtime,
-                        control: thread_control.clone(),
                         cadence: crate::adaptive::Cadence::default(),
-                        source: None,
                         frames: thread_frames,
                         ready: Some(ready_tx),
                         converter: convert::Converter::default(),
-                        output: thread_output,
+                        output: thread_output.clone(),
                     };
                     let callback_faults = faults.clone();
                     capturer.start_capture(source, move |result| {
@@ -263,8 +302,8 @@ impl Capture {
                         }
                         let before = Instant::now();
                         capturer.capture_frame();
-                        let period =
-                            Duration::from_secs_f64(1.0 / thread_control.profile().fps as f64);
+                        let fps = thread_output.lock().control.profile().fps;
+                        let period = Duration::from_secs_f64(1.0 / fps as f64);
                         if let Some(wait) = period.checked_sub(before.elapsed()) {
                             std::thread::sleep(wait);
                         }
@@ -299,13 +338,12 @@ pub(crate) mod tests {
     use super::*;
 
     fn prepared(quality: Quality, width: i32, height: i32) -> (FramePublisher, Capture) {
-        let output = Arc::new(parking_lot::Mutex::new(None));
+        let control = crate::adaptive::Control::new(quality);
+        let output = FrameOutput::shared(control.clone());
         let frames = Arc::new(AtomicU64::new(0));
         let mut publisher = FramePublisher {
             runtime: tokio::runtime::Handle::current(),
-            control: crate::adaptive::Control::new(quality),
             cadence: crate::adaptive::Cadence::default(),
-            source: None,
             frames: frames.clone(),
             ready: None,
             converter: convert::Converter::default(),
@@ -315,10 +353,11 @@ pub(crate) mod tests {
         publisher
             .publish_bgra(width, height, width as u32 * 4, &pixels)
             .unwrap();
+        let source = output.lock().source.clone().unwrap();
         let capture = Capture {
-            source: publisher.source.clone().unwrap(),
+            source,
             frames,
-            control: publisher.control.clone(),
+            control,
             stop: Arc::new(AtomicBool::new(false)),
             output,
         };
@@ -332,8 +371,9 @@ pub(crate) mod tests {
         let stop = capture.stop.clone();
         tokio::spawn(async move {
             let mut pixels = vec![180; (width * height * 4) as usize];
-            let mut tick =
-                tokio::time::interval(Duration::from_secs_f64(1. / quality.fps() as f64));
+            // Supply enough input for a live 30 -> 60 fps upgrade. The
+            // callback applies the actual frame rate of the active profile.
+            let mut tick = tokio::time::interval(Duration::from_secs_f64(1. / 60.));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Give the encoder motion at the selected cadence. A solid color
             // can leave bandwidth estimation stalled on the thumbnail.
@@ -410,6 +450,53 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_quality_uses_unscaled_frames_and_commits_only_after_publication() {
+        let (mut callback, mut capture) = prepared(Quality::Hd60, 2560, 1440);
+        let original = capture.control.clone();
+        assert_eq!(original.status().width, 1280);
+
+        // A failed publication simply drops its candidate source. The old
+        // callback must still prepare frames at the original limit.
+        drop(capture.source_for(Quality::QuadHd30));
+        let pixels = vec![120; 2560 * 1440 * 4];
+        callback.cadence = crate::adaptive::Cadence::default();
+        callback
+            .publish_bgra(2560, 1440, 2560 * 4, &pixels)
+            .unwrap();
+        assert_eq!(capture.control.ceiling(), Quality::Hd60);
+        assert_eq!(capture.control.status().width, 1280);
+
+        for quality in [
+            Quality::QuadHd30,
+            Quality::FullHd30,
+            Quality::FullHd60,
+            Quality::Hd60,
+        ] {
+            let source = capture.source_for(quality);
+            let resolution = source.video_resolution();
+            assert_eq!((resolution.width, resolution.height), quality.dimensions());
+            capture.set_quality(quality, source);
+            assert_eq!(callback.output.lock().control.profile().fps, quality.fps());
+            callback.cadence = crate::adaptive::Cadence::default();
+            callback
+                .publish_bgra(2560, 1440, 2560 * 4, &pixels)
+                .unwrap();
+            let status = capture.control.status();
+            assert_eq!((status.width, status.height), quality.dimensions());
+            assert_eq!(original.status().width, 1280);
+            assert!(!capture.stop.load(Ordering::Relaxed));
+        }
+        assert_eq!(capture.frames.load(Ordering::Relaxed), 6);
+
+        // A resized window should neither retain the old aspect ratio nor be
+        // upscaled to the maximum dimensions of a larger profile.
+        callback.cadence = crate::adaptive::Cadence::default();
+        callback.publish_bgra(960, 600, 960 * 4, &pixels).unwrap();
+        let size = capture.source_for(Quality::FullHd60).video_resolution();
+        assert_eq!((size.width, size.height), (960, 600));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn room_limit_redirects_live_quad_hd_frames_without_reopening_capture() {
         use futures_util::StreamExt;
         use livekit::{
@@ -449,23 +536,11 @@ pub(crate) mod tests {
             track::LocalVideoTrack,
             webrtc::{video_source::RtcVideoSource, video_stream::native::NativeVideoStream},
         };
-        let mut publisher = FramePublisher {
-            runtime: tokio::runtime::Handle::current(),
-            control: crate::adaptive::Control::new(Quality::FullHd60),
-            cadence: crate::adaptive::Cadence::default(),
-            source: None,
-            frames: Arc::default(),
-            ready: None,
-            converter: convert::Converter::default(),
-            output: Arc::default(),
-        };
+        let (mut publisher, capture) = prepared(Quality::FullHd60, 3440, 1440);
         let pixels = vec![255; 3440 * 1440 * 4];
-        publisher
-            .publish_bgra(3440, 1440, 3440 * 4, &pixels)
-            .unwrap();
         let track = LocalVideoTrack::create_video_track(
             "Adaptive synthetic ultrawide",
-            RtcVideoSource::Native(publisher.source.clone().unwrap()),
+            RtcVideoSource::Native(capture.source.clone()),
         );
         let mut frames = NativeVideoStream::new(track.rtc_track());
         // The same callback reads its controller on every frame. Change its
@@ -476,7 +551,7 @@ pub(crate) mod tests {
             (Quality::Hd60, (1480, 620)),
             (Quality::FullHd60, (2224, 928)),
         ] {
-            publisher.control = crate::adaptive::Control::new(quality);
+            publisher.output.lock().control = crate::adaptive::Control::new(quality);
             publisher.cadence = crate::adaptive::Cadence::default();
             publisher
                 .publish_bgra(3440, 1440, 3440 * 4, &pixels)
@@ -500,13 +575,11 @@ pub(crate) mod tests {
         let (ready, received) = tokio::sync::oneshot::channel();
         let mut publisher = FramePublisher {
             runtime: tokio::runtime::Handle::current(),
-            control: crate::adaptive::Control::new(Quality::FullHd30),
             cadence: crate::adaptive::Cadence::default(),
-            source: None,
             frames: frames.clone(),
             ready: Some(ready),
             converter: convert::Converter::default(),
-            output: Arc::default(),
+            output: FrameOutput::shared(crate::adaptive::Control::new(Quality::FullHd30)),
         };
         // ScreenCaptureKit and the Windows capturer call from a plain native thread.
         // Odd dimensions and row padding also exercise conversion and resizing.

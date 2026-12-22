@@ -21,6 +21,7 @@ impl Telinha {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.account_menu_open = false;
+                    this.close_quality_menu();
                     this.participants_open = !this.participants_open;
                     cx.notify();
                 }))

@@ -2,6 +2,92 @@ use super::*;
 use livekit::webrtc::desktop_capturer::DesktopCaptureSourceType as Kind;
 
 impl Telinha {
+    pub(super) fn quality_choices(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let current = if self.picker {
+            self.picker_quality
+        } else {
+            self.quality
+        };
+        let mut quality_choices = div().flex_shrink_0().flex().flex_col().gap(px(5.)).child(
+            div()
+                .mb_1()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(tr!(picker.quality)),
+        );
+        let qualities: [(Quality, SharedString); 4] = [
+            (
+                Quality::QuadHd30,
+                tr!(picker.small_room, max = Quality::MAX_QUAD_HD_CONNECTIONS).into(),
+            ),
+            (Quality::FullHd60, tr!(picker.smooth).into()),
+            (Quality::FullHd30, tr!(picker.low_cpu).into()),
+            (Quality::Hd60, tr!(picker.low_data).into()),
+        ];
+        for (index, (quality, note)) in qualities.into_iter().enumerate() {
+            let selected = current == quality;
+            let unavailable = self.starting || quality.for_room(self.room_connections) != quality;
+            quality_choices = quality_choices.child(
+                div()
+                    .id(("quality", index))
+                    .h(px(if compact { 38. } else { 44. }))
+                    .flex_shrink_0()
+                    .px_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if selected { FG } else { LINE }))
+                    .bg(rgb(if selected { PANEL } else { BG }))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(PANEL)))
+                    .when(unavailable, |option| option.opacity(0.45).cursor_default())
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(if selected { FG } else { MUTED }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(selected, |circle| {
+                                circle.child(div().size(px(5.)).rounded_full().bg(rgb(FG)))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(14.))
+                                    .child(quality.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child(note),
+                            ),
+                    )
+                    .when(selected, |option| {
+                        option.child(icon("icons/check.svg", 13., FG))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_quality(quality, cx);
+                    })),
+            );
+        }
+        quality_choices
+    }
+
     pub(super) fn picker(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let compact =
             window.viewport_size().width < px(1040.) || window.viewport_size().height < px(660.);
@@ -411,87 +497,7 @@ impl Telinha {
             );
         }
         settings = settings.child(div().h(px(1.)).flex_shrink_0().bg(rgb(LINE)));
-        let mut quality_choices = div().flex_shrink_0().flex().flex_col().gap(px(5.)).child(
-            div()
-                .mb_1()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(tr!(picker.quality)),
-        );
-        let qualities: [(Quality, SharedString); 4] = [
-            (
-                Quality::QuadHd30,
-                tr!(picker.small_room, max = Quality::MAX_QUAD_HD_CONNECTIONS).into(),
-            ),
-            (Quality::FullHd60, tr!(picker.smooth).into()),
-            (Quality::FullHd30, tr!(picker.low_cpu).into()),
-            (Quality::Hd60, tr!(picker.low_data).into()),
-        ];
-        for (index, (quality, note)) in qualities.into_iter().enumerate() {
-            let selected = self.picker_quality == quality;
-            let unavailable = self.starting || quality.for_room(self.room_connections) != quality;
-            quality_choices = quality_choices.child(
-                div()
-                    .id(("quality", index))
-                    .h(px(if compact { 38. } else { 44. }))
-                    .flex_shrink_0()
-                    .px_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(if selected { FG } else { LINE }))
-                    .bg(rgb(if selected { PANEL } else { BG }))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(PANEL)))
-                    .when(unavailable, |option| option.opacity(0.45).cursor_default())
-                    .child(
-                        div()
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(if selected { FG } else { MUTED }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(selected, |circle| {
-                                circle.child(div().size(px(5.)).rounded_full().bg(rgb(FG)))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(14.))
-                                    .child(quality.label()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .line_height(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(note),
-                            ),
-                    )
-                    .when(selected, |option| {
-                        option.child(icon("icons/check.svg", 13., FG))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.starting && quality.for_room(this.room_connections) == quality {
-                            this.picker_quality = quality;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        settings = settings.child(quality_choices);
+        settings = settings.child(self.quality_choices(compact, cx));
         let can_start = !disabled && self.selected_source.is_some() && self.audio_selection_ready();
         let selected = self.selected_source.and_then(|i| self.sources.get(i));
         let audio_label = if self.audio_selection == audio_selection::Selection::Off
