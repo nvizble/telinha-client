@@ -2,6 +2,26 @@
 //! patterns so a missing key is a compile error, with no runtime lookup.
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
+use telinha_shared::{CODE_LENGTH, CodeError, GuestNameError, MAX_GUEST_NAME_CHARS};
+
+pub fn code_error(error: CodeError) -> String {
+    match error {
+        CodeError::Length => tr!(home.code_length, length = CODE_LENGTH),
+        CodeError::Character => tr!(home.code_character).into(),
+        CodeError::Link => tr!(home.invalid_link).into(),
+    }
+}
+
+pub fn guest_name(input: &str) -> Result<String, String> {
+    telinha_shared::validate_guest_name(input)
+        .map(str::to_owned)
+        .map_err(|error| match error {
+            GuestNameError::ControlCharacter => tr!(guest.control_character).into(),
+            GuestNameError::Empty => tr!(guest.empty).into(),
+            GuestNameError::TooLong => tr!(guest.too_long, max = MAX_GUEST_NAME_CHARS),
+        })
+}
+
 pub fn people_count(count: usize) -> String {
     match count {
         0 => tr!(people.title).into(),
@@ -41,6 +61,27 @@ pub fn app_count(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_messages_use_the_shared_limits() {
+        assert_eq!(guest_name("  João  ").unwrap(), "João");
+        assert_eq!(
+            guest_name(" ").unwrap_err(),
+            "Informe seu nome para entrar."
+        );
+        assert_eq!(
+            guest_name("A\nB").unwrap_err(),
+            "O nome não pode conter quebras de linha ou caracteres de controle."
+        );
+        assert_eq!(
+            guest_name(&"á".repeat(MAX_GUEST_NAME_CHARS + 1)).unwrap_err(),
+            format!("Use um nome com até {MAX_GUEST_NAME_CHARS} caracteres.")
+        );
+        assert_eq!(
+            code_error(CodeError::Length),
+            format!("O código tem {CODE_LENGTH} caracteres. Confira se copiou tudo.")
+        );
+    }
 
     #[test]
     fn counts_and_ranges_use_portuguese_forms() {

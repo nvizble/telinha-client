@@ -449,7 +449,7 @@ async fn resolve_with_account(
     if let Some(token) = account_token {
         request = request.bearer_auth(token);
     } else {
-        let name = telinha_shared::normalize_guest_name(guest_name.unwrap_or_default())
+        let name = crate::locale::guest_name(guest_name.unwrap_or_default())
             .map_err(|message| anyhow!(message))?;
         request = request.query(&[("guest_name", name)]);
     }

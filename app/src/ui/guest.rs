@@ -54,10 +54,10 @@ impl Telinha {
             self.start_room(code, None, cx);
             return;
         }
-        let name = match telinha_shared::normalize_guest_name(&prompt.input.text) {
+        let name = match crate::locale::guest_name(&prompt.input.text) {
             Ok(name) => name,
             Err(error) => {
-                prompt.error = Some(error.into());
+                prompt.error = Some(error);
                 cx.notify();
                 return;
             }

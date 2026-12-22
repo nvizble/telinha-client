@@ -790,7 +790,7 @@ impl Telinha {
         match RoomCode::from_input(input) {
             Ok(code) => self.connect(code, cx),
             Err(e) => {
-                self.error = Some(e.to_string());
+                self.error = Some(crate::locale::code_error(e));
                 cx.notify();
             }
         }
@@ -1184,7 +1184,7 @@ impl Telinha {
                     self.error = None;
                 }
                 Err(error) => {
-                    self.error = Some(error.to_string());
+                    self.error = Some(crate::locale::code_error(error));
                 }
             }
             self.select_all = false;

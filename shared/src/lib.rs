@@ -134,19 +134,39 @@ pub struct SessionCredentials {
 
 pub const MAX_GUEST_NAME_CHARS: usize = 40;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestNameError {
+    ControlCharacter,
+    Empty,
+    TooLong,
+}
+
 /// A display name never supplies an account identity or authorization.
-pub fn normalize_guest_name(value: &str) -> Result<String, &'static str> {
+pub fn validate_guest_name(value: &str) -> Result<&str, GuestNameError> {
     if value.chars().any(char::is_control) {
-        return Err("O nome não pode conter quebras de linha ou caracteres de controle.");
+        return Err(GuestNameError::ControlCharacter);
     }
     let name = value.trim();
     if name.is_empty() {
-        return Err("Informe seu nome para entrar.");
+        return Err(GuestNameError::Empty);
     }
     if name.chars().count() > MAX_GUEST_NAME_CHARS {
-        return Err("Use um nome com até 40 caracteres.");
+        return Err(GuestNameError::TooLong);
     }
-    Ok(name.to_owned())
+    Ok(name)
+}
+
+/// Keep the original messages for callers without a desktop locale.
+pub fn normalize_guest_name(value: &str) -> Result<String, &'static str> {
+    validate_guest_name(value)
+        .map(str::to_owned)
+        .map_err(|error| match error {
+            GuestNameError::ControlCharacter => {
+                "O nome não pode conter quebras de linha ou caracteres de controle."
+            }
+            GuestNameError::Empty => "Informe seu nome para entrar.",
+            GuestNameError::TooLong => "Use um nome com até 40 caracteres.",
+        })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

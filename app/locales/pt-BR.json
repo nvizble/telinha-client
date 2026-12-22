@@ -159,14 +159,17 @@
     "watch": "Assistir"
   },
   "guest": {
+    "control_character": "O nome não pode conter quebras de linha ou caracteres de controle.",
     "description": "Escolha o nome que seus amigos vão ver na sessão.",
+    "empty": "Informe seu nome para entrar.",
     "join": "Entrar na sessão",
     "name": "Seu nome",
     "placeholder": "Seu nome ou apelido",
     "remember": "Vamos lembrar neste computador. Você pode editar antes de entrar novamente.",
     "save_failed": "Não foi possível lembrar seu nome neste computador.",
     "single_line": "Use um nome em uma linha, sem caracteres de controle.",
-    "title": "Como podemos chamar você?"
+    "title": "Como podemos chamar você?",
+    "too_long": "Use um nome com até {max} caracteres."
   },
   "home": {
     "add_to_server": "Adicionar a um servidor",
@@ -174,11 +177,14 @@
     "auto_on": "Entrada automática ativada",
     "call_count": "{count} na call",
     "choose_call": "Escolha sua call",
+    "code_character": "O código só usa letras de a a z e números de 2 a 7.",
+    "code_length": "O código tem {length} caracteres. Confira se copiou tudo.",
     "create": "Criar sessão",
     "discord_login": "Entrar com o Discord",
     "enter_code": "Entrar com código ou link",
     "install_help": "Adicione a telinha ao seu servidor para encontrar seus amigos automaticamente.",
     "intro": "Entre com o Discord uma vez. Depois é só entrar numa call: quem estiver nela e abrir a telinha cai na mesma sessão.",
+    "invalid_link": "Esse link não é da telinha. Cole o código da sessão.",
     "invite_bot": "Leve a telinha para sua call",
     "join": "Entrar",
     "join_call": "Entrar na call",
