@@ -66,7 +66,7 @@ pub enum Event {
     StreamPaused(String),
     StreamRemoved(String),
     StreamSound(crate::sounds::Cue),
-    Publishing(Option<String>),
+    Publishing(Option<(String, Quality)>),
     CaptureFps(u64),
     QualityStatus(crate::adaptive::Status),
     Cameras {
@@ -587,6 +587,37 @@ struct Sharing {
     audio_application: Option<audio::Source>,
 }
 
+impl Sharing {
+    async fn replace_screen(
+        &mut self,
+        room: &Room,
+        mut next: Capture,
+        name: &str,
+        preview: &crate::local_preview::State,
+    ) -> anyhow::Result<()> {
+        if self.capture.control.ceiling() == next.control.ceiling() {
+            next.replace(&self.capture);
+        } else {
+            // LiveKit 0.10.1 sets the sender limits at publish time. Prepare
+            // a new video publication before retiring the previous one, so a
+            // rejected switch leaves the old screen, audio and camera intact.
+            let track = publish_screen(room, &next, name).await?;
+            let previous = std::mem::replace(&mut self.track, track);
+            previous.disable();
+            let _ = room
+                .local_participant()
+                .unpublish_track(&previous.sid())
+                .await;
+            self._preview =
+                crate::local_preview::Worker::start(self.track.clone(), preview.clone());
+        }
+        self.capture = next;
+        self._adaptive =
+            crate::adaptive::Worker::start(self.track.clone(), self.capture.control.clone());
+        Ok(())
+    }
+}
+
 async fn unpublish(room: &Room, sharing: &mut Option<Sharing>, events: &Events) {
     sharing.take(); // Stop capture immediately, even if signalling is unavailable.
     unpublish_kind(room, VideoKind::Screen).await;
@@ -726,7 +757,7 @@ async fn connected(
                     let (faults, receiver) = mpsc::unbounded_channel();
                     preparing_screen.spawn(async move {
                         let capture = Capture::start(source.clone(), quality, faults).await;
-                        (request, source, quality, audio, capture, receiver)
+                        (request, source, audio, capture, receiver)
                     });
                 }
                 Some(SessionCommand::StartCamera { request, device }) => {
@@ -750,16 +781,15 @@ async fn connected(
                 None => break,
             },
             Some(result) = preparing_screen.join_next(), if !preparing_screen.is_empty() => {
-                if let Ok((request, source, quality, audio, capture, receiver)) = result && request == share_request {
+                if let Ok((request, source, audio, capture, receiver)) = result && request == share_request {
                     match capture {
-                        Ok(mut capture) => {
+                        Ok(capture) => {
+                            let quality = capture.control.ceiling();
                             if let Some(current) = &mut sharing {
-                                capture.replace(&current.capture);
-                                current.capture = capture;
-                                current._adaptive = crate::adaptive::Worker::start(current.track.clone(), current.capture.control.clone());
-                                capture_faults = receiver;
-                                previous_frames = 0;
-                                events.send(Event::Publishing(Some(source.name)));
+                                if let Err(error) = current.replace_screen(room, capture, &source.name, &media.preview).await {
+                                    events.send(Event::Error(error.to_string()));
+                                    continue;
+                                }
                                 #[cfg(target_os = "windows")]
                                 if current.audio_application != audio || (audio.is_some() && current._audio.is_none()) {
                                     current._audio.take();
@@ -771,20 +801,21 @@ async fn connected(
                                 }
                             } else {
                                 let (audio_faults, audio_receiver) = mpsc::unbounded_channel();
-                                match publish(room, capture, source.clone(), quality, audio, PublishContext { audio_faults, events: &events, preview: &media.preview }).await {
+                                match publish(room, capture, &source.name, audio, PublishContext { audio_faults, events: &events, preview: &media.preview }).await {
                                     Ok(value) => {
                                         sharing = Some(value);
-                                        capture_faults = receiver;
                                         audio_errors = audio_receiver;
-                                        previous_frames = 0;
-                                        events.send(Event::Publishing(Some(source.name)));
                                     }
                                     Err(error) => {
                                         unpublish(room, &mut sharing, &events).await;
                                         events.send(Event::Error(error.to_string()));
+                                        continue;
                                     }
                                 }
                             }
+                            capture_faults = receiver;
+                            previous_frames = 0;
+                            events.send(Event::Publishing(Some((source.name, quality))));
                         }
                         Err(error) => events.send(Event::Error(error.to_string())),
                     }
@@ -1018,11 +1049,50 @@ struct PublishContext<'a> {
     preview: &'a crate::local_preview::State,
 }
 
+fn screen_options(quality: Quality) -> TrackPublishOptions {
+    TrackPublishOptions {
+        source: TrackSource::Screenshare,
+        simulcast: false,
+        // H.264 on macOS uses VideoToolbox. VP8 is the default elsewhere.
+        video_codec: match std::env::var("TELINHA_CODEC").as_deref() {
+            Ok("h264") => VideoCodec::H264,
+            Ok("vp9") => VideoCodec::VP9,
+            Ok("av1") => VideoCodec::AV1,
+            _ if cfg!(target_os = "macos") => VideoCodec::H264,
+            _ => VideoCodec::VP8,
+        },
+        video_encoding: Some(VideoEncoding {
+            max_bitrate: quality.bitrate(),
+            max_framerate: quality.fps() as f64,
+        }),
+        ..Default::default()
+    }
+}
+
+async fn publish_screen(
+    room: &Room,
+    capture: &Capture,
+    name: &str,
+) -> anyhow::Result<LocalVideoTrack> {
+    let track =
+        LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(capture.source.clone()));
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        room.local_participant().publish_track(
+            LocalTrack::Video(track.clone()),
+            screen_options(capture.control.ceiling()),
+        ),
+    )
+    .await
+    .context("A conexão demorou para publicar a tela. Tente novamente.")?
+    .context("Não deu pra publicar a tela. Tente de novo.")?;
+    Ok(track)
+}
+
 async fn publish(
     room: &Room,
     capture: Capture,
-    source: Source,
-    quality: Quality,
+    name: &str,
     audio_application: Option<audio::Source>,
     context: PublishContext<'_>,
 ) -> anyhow::Result<Sharing> {
@@ -1031,34 +1101,7 @@ async fn publish(
         events,
         preview,
     } = context;
-    let track = LocalVideoTrack::create_video_track(
-        &source.name,
-        RtcVideoSource::Native(capture.source.clone()),
-    );
-    room.local_participant()
-        .publish_track(
-            LocalTrack::Video(track.clone()),
-            TrackPublishOptions {
-                source: TrackSource::Screenshare,
-                simulcast: false,
-                // H.264 on macOS uses VideoToolbox. VP8 is the conservative CPU baseline
-                // on Windows; the spike can override this without changing capture.
-                video_codec: match std::env::var("TELINHA_CODEC").as_deref() {
-                    Ok("h264") => VideoCodec::H264,
-                    Ok("vp9") => VideoCodec::VP9,
-                    Ok("av1") => VideoCodec::AV1,
-                    _ if cfg!(target_os = "macos") => VideoCodec::H264,
-                    _ => VideoCodec::VP8,
-                },
-                video_encoding: Some(VideoEncoding {
-                    max_bitrate: quality.bitrate(),
-                    max_framerate: quality.fps() as f64,
-                }),
-                ..Default::default()
-            },
-        )
-        .await
-        .context("Não deu pra publicar a tela. Tente de novo.")?;
+    let track = publish_screen(room, &capture, name).await?;
     #[cfg(target_os = "windows")]
     let audio = publish_audio(room, audio_application.clone(), audio_faults, events).await;
     #[cfg(not(target_os = "windows"))]
@@ -1074,6 +1117,27 @@ async fn publish(
         #[cfg(target_os = "windows")]
         audio_application,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_sender_limits_follow_the_selected_ceiling_in_both_directions() {
+        for (quality, bitrate, fps) in [
+            (Quality::FullHd30, 4_000_000, 30.),
+            (Quality::FullHd60, 6_000_000, 60.),
+            (Quality::Hd60, 3_000_000, 60.),
+            (Quality::FullHd30, 4_000_000, 30.),
+        ] {
+            let options = screen_options(quality);
+            assert_eq!(options.source, TrackSource::Screenshare);
+            let encoding = options.video_encoding.unwrap();
+            assert_eq!(encoding.max_bitrate, bitrate);
+            assert_eq!(encoding.max_framerate, fps);
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]

@@ -379,7 +379,7 @@ impl Telinha {
         .into_iter()
         .enumerate()
         {
-            let selected = self.quality == quality;
+            let selected = self.picker_quality == quality;
             quality_choices = quality_choices.child(
                 div()
                     .id(("quality", index))
@@ -395,7 +395,7 @@ impl Telinha {
                     .gap_3()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(PANEL)))
-                    .when(self.starting || self.publishing.is_some(), |option| {
+                    .when(self.starting, |option| {
                         option.opacity(0.45).cursor_default()
                     })
                     .child(
@@ -425,8 +425,8 @@ impl Telinha {
                         option.child(icon("icons/check.svg", 13., FG))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.starting && this.publishing.is_none() {
-                            this.quality = quality;
+                        if !this.starting {
+                            this.picker_quality = quality;
                             cx.notify();
                         }
                     })),
@@ -487,7 +487,7 @@ impl Telinha {
                             .text_size(px(10.))
                             .text_color(rgb(MUTED))
                             .truncate()
-                            .child(format!("{} · {audio_label}", self.quality.label())),
+                            .child(format!("{} · {audio_label}", self.picker_quality.label())),
                     ),
             )
             .child(

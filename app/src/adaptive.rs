@@ -132,6 +132,9 @@ impl Control {
     pub fn profile(&self) -> Profile {
         self.0.lock().profile
     }
+    pub fn ceiling(&self) -> Quality {
+        self.0.lock().ceiling
+    }
     pub fn status(&self) -> Status {
         self.0.lock().status.clone()
     }
@@ -150,9 +153,12 @@ impl Control {
     }
 
     pub fn preserve_profile(&self, previous: &Self) {
-        let profile = previous.profile();
+        let (ceiling, profile) = {
+            let state = previous.0.lock();
+            (state.ceiling, state.profile)
+        };
         let mut state = self.0.lock();
-        if profiles(state.ceiling).contains(&profile) {
+        if state.ceiling == ceiling {
             state.profile = profile;
         }
     }
@@ -575,6 +581,15 @@ mod tests {
         let next = Control::new(Quality::FullHd60);
         next.preserve_profile(&original);
         assert_eq!(next.profile(), PROFILES[3]);
+    }
+
+    #[test]
+    fn a_new_ceiling_starts_with_the_requested_frame_rate() {
+        let original = Control::new(Quality::FullHd30);
+        let upgraded = Control::new(Quality::FullHd60);
+        upgraded.preserve_profile(&original);
+        assert_eq!(upgraded.ceiling(), Quality::FullHd60);
+        assert_eq!(upgraded.profile().fps, 60);
     }
 
     #[test]

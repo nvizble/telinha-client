@@ -106,6 +106,7 @@ pub struct Telinha {
     source_previews: HashMap<usize, Arc<RenderImage>>,
     source_preview_done: HashSet<usize>,
     quality: Quality,
+    picker_quality: Quality,
     quality_status: Option<crate::adaptive::Status>,
     audio_sources: Vec<crate::audio::Application>,
     audio_selection: audio_selection::Selection,
@@ -203,6 +204,7 @@ impl Telinha {
             source_previews: HashMap::new(),
             source_preview_done: HashSet::new(),
             quality: Quality::FullHd30,
+            picker_quality: Quality::FullHd30,
             quality_status: None,
             audio_sources: vec![],
             sharing_audio: audio_selection::Selection::Off,
@@ -571,14 +573,14 @@ impl Telinha {
                         sounds::play(cue, self.backend.volume.clone());
                     }
                 }
-                Event::Publishing(name) => {
-                    if name.is_some() {
+                Event::Publishing(publication) => {
+                    let name = publication.map(|(name, quality)| {
+                        self.quality = quality;
                         self.sharing_audio = self.audio_selection;
-                    }
-                    if name.is_some() {
                         self.close_source_picker(cx);
                         self.starting = false;
-                    }
+                        name
+                    });
                     let had_preview = self.local_preview;
                     self.set_publishing(name);
                     self.sync_preview_enabled();
@@ -1017,6 +1019,7 @@ impl Telinha {
             self.refreshing_sources = true;
         } else {
             self.close_source_picker(cx);
+            self.picker_quality = self.quality;
         }
         if self.publishing.is_some() {
             self.audio_selection = self.sharing_audio;
@@ -1091,7 +1094,7 @@ impl Telinha {
                         .map(crate::audio::Source::Application)
                 },
                 source,
-                quality: self.quality,
+                quality: self.picker_quality,
             });
         }
         cx.notify();
