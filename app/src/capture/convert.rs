@@ -66,14 +66,10 @@ impl Converter {
         // retain the established path, including all edge pixels.
         if w % 2 == 0 && h % 2 == 0 && w as u64 * h as u64 >= width as u64 * height as u64 * 3 {
             // ARGBScale only has an exact box prefilter for certain ratios.
-            // Above 2:1, first average each 2x2 block, then let I420Scale finish
-            // the reduction. A single arbitrary-ratio ARGB resize would alias
-            // fine text/patterns (notably 5120x1440 -> 1810x508).
-            let (work_width, work_height) = if w as u32 >= width * 2 && h as u32 >= height * 2 {
-                (w as u32 / 2, h as u32 / 2)
-            } else {
-                (width, height)
-            };
+            // Average 2x2 blocks even just below 2:1, then let I420Scale
+            // finish the resize. Direct 5120x1440 -> 2714x762 aliases fine
+            // patterns. The intermediate 2560x720 avoids that moiré.
+            let (work_width, work_height) = (w as u32 / 2, h as u32 / 2);
             let packed_stride = work_width * 4;
             self.scaled_bgra
                 .resize(packed_stride as usize * work_height as usize, 0);
@@ -145,7 +141,7 @@ mod tests {
         let mut converter = Converter::default();
         for (w, h, width, height, scratch_len) in [
             (3440, 1440, 2224, 930, 0),
-            (5120, 1440, 2714, 762, 2714 * 762 * 4),
+            (5120, 1440, 2714, 762, 2560 * 720 * 4),
             (7680, 2160, 2714, 762, 3840 * 1080 * 4),
         ] {
             let stride = w * 4 + 32;
@@ -197,19 +193,24 @@ mod tests {
             }
         }
         let mut converter = Converter::default();
-        let buffer = converter
-            .convert(w as i32, h as i32, w as u32 * 4, &data, Quality::Hd60)
-            .unwrap();
-        assert_eq!((buffer.width(), buffer.height()), (1810, 508));
-        // A one-pixel checkerboard should become uniform mid-gray. Direct
-        // arbitrary-ratio ARGBScale leaves a strong moire pattern here.
-        assert!(
-            buffer
-                .data()
-                .0
-                .iter()
-                .all(|luma| (125..=127).contains(luma))
-        );
+        for (quality, size) in [
+            (Quality::Hd60, (1810, 508)),
+            (Quality::FullHd30, (2714, 762)),
+        ] {
+            let buffer = converter
+                .convert(w as i32, h as i32, w as u32 * 4, &data, quality)
+                .unwrap();
+            assert_eq!((buffer.width(), buffer.height()), size);
+            // A one-pixel checkerboard should become uniform mid-gray. Direct
+            // arbitrary-ratio ARGBScale leaves a strong moire pattern here.
+            let y = buffer.data().0;
+            assert!(
+                y.iter().all(|luma| (125..=127).contains(luma)),
+                "{quality:?} checkerboard range {:?} to {:?}",
+                y.iter().min(),
+                y.iter().max()
+            );
+        }
     }
 
     #[test]
