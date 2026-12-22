@@ -296,6 +296,33 @@ impl Capture {
 mod tests {
     use super::*;
 
+    fn prepared(quality: Quality, width: i32, height: i32) -> (FramePublisher, Capture) {
+        let output = Arc::new(parking_lot::Mutex::new(None));
+        let frames = Arc::new(AtomicU64::new(0));
+        let mut publisher = FramePublisher {
+            runtime: tokio::runtime::Handle::current(),
+            control: crate::adaptive::Control::new(quality),
+            cadence: crate::adaptive::Cadence::default(),
+            source: None,
+            frames: frames.clone(),
+            ready: None,
+            converter: convert::Converter::default(),
+            output: output.clone(),
+        };
+        let pixels = vec![255; (width * height * 4) as usize];
+        publisher
+            .publish_bgra(width, height, width as u32 * 4, &pixels)
+            .unwrap();
+        let capture = Capture {
+            source: publisher.source.clone().unwrap(),
+            frames,
+            control: publisher.control.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            output,
+        };
+        (publisher, capture)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prepared_capture_does_not_replace_video_until_committed() {
         use futures_util::StreamExt;
@@ -306,36 +333,13 @@ mod tests {
                 video_stream::native::NativeVideoStream,
             },
         };
-        fn prepared() -> (FramePublisher, Capture) {
-            let output = Arc::new(parking_lot::Mutex::new(None));
-            let frames = Arc::new(AtomicU64::new(0));
-            let mut publisher = FramePublisher {
-                runtime: tokio::runtime::Handle::current(),
-                control: crate::adaptive::Control::new(Quality::FullHd30),
-                cadence: crate::adaptive::Cadence::default(),
-                source: None,
-                frames: frames.clone(),
-                ready: None,
-                converter: convert::Converter::default(),
-                output: output.clone(),
-            };
-            publisher.publish_bgra(32, 32, 128, &[255; 4096]).unwrap();
-            let capture = Capture {
-                source: publisher.source.clone().unwrap(),
-                frames,
-                control: publisher.control.clone(),
-                stop: Arc::new(AtomicBool::new(false)),
-                output,
-            };
-            (publisher, capture)
-        }
-        let (mut original, current) = prepared();
+        let (mut original, current) = prepared(Quality::FullHd30, 32, 32);
         let track = LocalVideoTrack::create_video_track(
             "Synthetic switch",
             RtcVideoSource::Native(current.source.clone()),
         );
         let mut frames = NativeVideoStream::new(track.rtc_track());
-        let (_, canceled) = prepared();
+        let (_, canceled) = prepared(Quality::FullHd30, 32, 32);
         drop(canceled);
         assert!(!current.stop.load(Ordering::Relaxed));
         original.cadence = crate::adaptive::Cadence::default();
@@ -346,7 +350,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let (mut next, mut replacement) = prepared();
+        let (mut next, mut replacement) = prepared(Quality::FullHd30, 32, 32);
         replacement.replace(&current);
         assert!(current.stop.load(Ordering::Relaxed));
         drop(current);
@@ -373,13 +377,39 @@ mod tests {
         })
         .await
         .expect("Existing published source did not receive the replacement pixels");
+    }
 
-        replacement.control.prepared(2560, 1440, Duration::ZERO);
-        replacement.limit_to_full_hd();
-        let size = replacement.source.video_resolution();
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn room_limit_redirects_live_quad_hd_frames_without_reopening_capture() {
+        use futures_util::StreamExt;
+        use livekit::{
+            track::LocalVideoTrack,
+            webrtc::{video_source::RtcVideoSource, video_stream::native::NativeVideoStream},
+        };
+        let (mut callback, mut capture) = prepared(Quality::QuadHd30, 2560, 1440);
+        let initial = capture.source.video_resolution();
+        assert_eq!((initial.width, initial.height), (2560, 1440));
+        capture.limit_to_full_hd();
+        assert_eq!(capture.control.ceiling(), Quality::FullHd30);
+        assert!(!capture.stop.load(Ordering::Relaxed));
+        let size = capture.source.video_resolution();
         assert_eq!((size.width, size.height), (1920, 1080));
-        assert_eq!(replacement.control.ceiling(), Quality::FullHd30);
-        assert!(!replacement.stop.load(Ordering::Relaxed));
+
+        let track = LocalVideoTrack::create_video_track(
+            "Synthetic room limit",
+            RtcVideoSource::Native(capture.source.clone()),
+        );
+        let mut frames = NativeVideoStream::new(track.rtc_track());
+        callback.cadence = crate::adaptive::Cadence::default();
+        callback
+            .publish_bgra(2560, 1440, 2560 * 4, &vec![64; 2560 * 1440 * 4])
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(3), frames.next())
+            .await
+            .expect("Running capture did not reach the new track")
+            .unwrap();
+        assert_eq!((frame.buffer.width(), frame.buffer.height()), (1920, 1080));
+        assert_eq!(capture.frames.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
