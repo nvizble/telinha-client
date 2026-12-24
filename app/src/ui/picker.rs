@@ -1,506 +1,694 @@
 use super::*;
 use livekit::webrtc::desktop_capturer::DesktopCaptureSourceType as Kind;
 
+pub(super) fn source_kind(screen: bool) -> Kind {
+    if screen { Kind::Screen } else { Kind::Window }
+}
+
+// Never infer consent from the order returned by the OS. The only implicit
+// choice is a portal placeholder, which itself opens a native chooser.
+pub(super) fn review_source(
+    previous: Option<&Source>,
+    sources: &[Source],
+    system: bool,
+) -> Option<usize> {
+    if system {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return sources
+            .iter()
+            .position(|source| source.id.is_none() && source.kind == Kind::Generic);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return None;
+    }
+    let previous = previous?;
+    let id = previous.id?;
+    sources
+        .iter()
+        .position(|source| source.id == Some(id) && source.kind == previous.kind)
+}
+
+fn source_icon(kind: Kind) -> &'static str {
+    if kind == Kind::Screen {
+        "icons/monitor.svg"
+    } else {
+        "icons/window.svg"
+    }
+}
+
+fn section_title(title: &'static str) -> Div {
+    div()
+        .text_size(px(15.))
+        .line_height(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
+
+fn check_mark(selected: bool) -> Div {
+    div()
+        .size(px(17.))
+        .flex_shrink_0()
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(if selected { FG } else { CONTROL_LINE }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(selected, |mark| {
+            mark.bg(rgb(FG)).child(icon("icons/check.svg", 13., SUNK))
+        })
+}
+
 impl Telinha {
+    pub(super) fn cancel_picker(&mut self, cx: &mut Context<Self>) {
+        if self.starting {
+            let _ = self.backend.commands.send(Command::CancelShare);
+            self.starting = false;
+        }
+        self.close_source_picker(cx);
+        cx.notify();
+    }
+
+    pub(super) fn back_to_sources(&mut self, cx: &mut Context<Self>) {
+        if self.starting {
+            return;
+        }
+        self.audio_apps_open = false;
+        self.selected_source = None;
+        cx.notify();
+    }
+
+    pub(super) fn can_share(&self) -> bool {
+        self.picker
+            && !self.loading_sources
+            && !self.starting
+            && !self.reconnecting
+            && !self.audio_apps_open
+            && self
+                .selected_source
+                .is_some_and(|index| index < self.sources.len())
+            && self.audio_selection_ready()
+    }
+
     pub(super) fn quality_choices(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let current = if self.picker {
             self.picker_quality
         } else {
             self.quality
         };
-        let mut quality_choices = div().flex_shrink_0().flex().flex_col().gap(px(5.)).child(
-            div()
-                .mb_1()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(tr!(picker.quality)),
-        );
-        let qualities: [(Quality, SharedString); 4] = [
+        let profiles: [(Quality, SharedString); 4] = [
+            (Quality::FullHd30, tr!(picker.low_cpu).into()),
+            (Quality::FullHd60, tr!(picker.smooth).into()),
+            (Quality::Hd60, tr!(picker.low_data).into()),
             (
                 Quality::QuadHd30,
                 tr!(picker.small_room, max = Quality::MAX_QUAD_HD_CONNECTIONS).into(),
             ),
-            (Quality::FullHd60, tr!(picker.smooth).into()),
-            (Quality::FullHd30, tr!(picker.low_cpu).into()),
-            (Quality::Hd60, tr!(picker.low_data).into()),
         ];
-        for (index, (quality, note)) in qualities.into_iter().enumerate() {
-            let selected = current == quality;
-            let unavailable = self.starting || quality.for_room(self.room_connections) != quality;
-            quality_choices = quality_choices.child(
-                div()
-                    .id(("quality", index))
-                    .h(px(if compact { 38. } else { 44. }))
-                    .flex_shrink_0()
-                    .px_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(if selected { FG } else { LINE }))
-                    .bg(rgb(if selected { PANEL } else { BG }))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(PANEL)))
-                    .when(unavailable, |option| option.opacity(0.45).cursor_default())
-                    .child(
-                        div()
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(if selected { FG } else { MUTED }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(selected, |circle| {
-                                circle.child(div().size(px(5.)).rounded_full().bg(rgb(FG)))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(14.))
-                                    .child(quality.label()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .line_height(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(note),
-                            ),
-                    )
-                    .when(selected, |option| {
-                        option.child(icon("icons/check.svg", 13., FG))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_quality(quality, cx);
-                    })),
-            );
+        let mut choices = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_title(tr!(picker.quality)));
+        let columns = if self.picker { 2 } else { 1 };
+        for (row, profiles) in profiles.chunks(columns).enumerate() {
+            let mut line = div().flex().flex_shrink_0().gap_2();
+            for (column, (profile, note)) in profiles.iter().enumerate() {
+                let quality = *profile;
+                let selected = current == quality;
+                let available = quality.for_room(self.room_connections) == quality;
+                let enabled = available && !self.starting;
+                let description = if available {
+                    note.clone()
+                } else {
+                    tr!(picker.quality_limit, max = Quality::MAX_QUAD_HD_CONNECTIONS).into()
+                };
+                line = line.child(
+                    div()
+                        .id(("quality", row * columns + column))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(if compact { 54. } else { 60. }))
+                        .px_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(if selected {
+                            FG
+                        } else if available {
+                            CONTROL_LINE
+                        } else {
+                            LINE
+                        }))
+                        .bg(rgb(if selected { PANEL } else { SUNK }))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(check_mark(selected))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(if available { FG } else { MUTED }))
+                                        .child(quality.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(rgb(if available { MUTED } else { WARN }))
+                                        .child(description),
+                                ),
+                        )
+                        .when(enabled, |option| {
+                            option
+                                .map(keyboard_control)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(PANEL)).border_color(rgb(FG)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_quality(quality, cx)
+                                }))
+                        }),
+                );
+            }
+            choices = choices.child(line);
         }
-        quality_choices
+        choices
     }
 
     pub(super) fn picker(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let compact =
-            window.viewport_size().width < px(1040.) || window.viewport_size().height < px(660.);
-        let columns = if compact { 2 } else { 3 };
-        let page_size = columns * 2;
-        let side_width = if compact { 264. } else { 288. };
-        let padding = if compact { 20. } else { 24. };
-        let kind = if self.source_tab_screen {
-            Kind::Screen
+            window.viewport_size().width < px(1040.) || window.viewport_size().height < px(680.);
+        let padding = ((f32::from(window.viewport_size().width) - 1100.) / 2.).max(if compact {
+            20.
         } else {
-            Kind::Window
+            32.
+        });
+        let system = crate::capture::uses_system_picker();
+        let selected = self
+            .selected_source
+            .and_then(|index| self.sources.get(index).map(|source| (index, source)));
+        let review = selected.is_some();
+        let title = match (review, system, self.publishing.is_some()) {
+            (true, false, true) => tr!(picker.review_switch),
+            (true, false, false) => tr!(picker.review),
+            (_, true, true) => tr!(picker.switch),
+            (_, true, false) => tr!(stage.share),
+            (_, false, true) => tr!(picker.switch_title),
+            (_, false, false) => tr!(picker.title),
         };
+        let header = div()
+            .h(px(if compact { 62. } else { 76. }))
+            .px(px(padding))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .when(!system, |row| {
+                row.child(div().text_sm().text_color(rgb(MUTED)).child(if review {
+                    tr!(picker.step_settings)
+                } else {
+                    tr!(picker.step_source)
+                }))
+            });
+
+        let mut picker = div()
+            .track_focus(&self.picker_focus)
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(header);
+        if let Some((index, source)) = selected {
+            let side_width = if compact { 352. } else { 392. };
+            let mut settings = div()
+                .id("sharing-settings")
+                .overflow_y_scroll()
+                .track_scroll(&self.settings_list.scroll)
+                .w(px(side_width))
+                .flex_shrink_0()
+                .min_h_0()
+                .px_1()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap(px(if compact { 10. } else { 16. }))
+                .child(
+                    self.settings_list
+                        .row(0, cx)
+                        .child(self.quality_choices(compact, cx)),
+                );
+            if cfg!(target_os = "windows") {
+                settings = settings.child(
+                    self.settings_list
+                        .row(1, cx)
+                        .child(self.audio_options(compact, cx)),
+                );
+            } else {
+                settings = settings.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(icon("icons/mute.svg", 18., MUTED))
+                                .child(section_title(tr!(picker.video_only))),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .line_height(px(21.))
+                                .whitespace_normal()
+                                .text_color(rgb(MUTED))
+                                .child(tr!(picker.video_only_help)),
+                        ),
+                );
+            }
+            picker = picker
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(padding))
+                        .pb_4()
+                        .flex()
+                        .gap(px(if compact { 20. } else { 32. }))
+                        .child(self.review_preview(index, source, system, cx))
+                        .child(settings),
+                )
+                .child(self.review_footer(padding, system, cx));
+            if self.audio_apps_open && cfg!(target_os = "windows") {
+                let menu = self.audio_app_menu(
+                    compact,
+                    side_width + padding + 16.,
+                    if compact { 52. } else { 76. },
+                    cx,
+                );
+                picker = picker.child(deferred(menu).with_priority(3));
+            }
+        } else {
+            picker = picker.child(self.source_browser(padding, compact, system, cx));
+        }
+        picker.into_any_element()
+    }
+
+    fn source_browser(
+        &self,
+        padding: f32,
+        compact: bool,
+        system: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let kind = source_kind(self.source_tab_screen);
         let choices: Vec<_> = self
             .sources
             .iter()
             .enumerate()
             .filter(|(_, source)| source.kind == kind)
             .collect();
+        let columns = 3;
+        let page_size = columns * 2;
         let pages = choices.len().div_ceil(page_size).max(1);
         let page = self.source_page.min(pages - 1);
         let disabled = self.starting || self.loading_sources;
-
-        let title = div()
-            .flex_shrink_0()
-            .h(px(if compact { 74. } else { 92. }))
-            .px(px(padding))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap_1()
-            .child(
-                div()
-                    .text_size(px(if compact { 21. } else { 24. }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if self.publishing.is_some() {
-                        tr!(picker.switch_title)
-                    } else {
-                        tr!(picker.title)
-                    }),
-            )
-            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
-                if crate::capture::uses_system_picker() {
-                    tr!(picker.system_hint)
-                } else if cfg!(target_os = "windows") {
-                    tr!(picker.windows_hint)
-                } else {
-                    tr!(picker.video_hint)
-                },
-            ));
-
-        let mut sources = div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(10.));
-        if !crate::capture::uses_system_picker() {
-            let mut tabs = div()
-                .h(px(36.))
-                .p(px(3.))
-                .rounded(px(8.))
-                .bg(rgb(SUNK))
-                .flex()
-                .gap(px(3.));
-            for (screen, label, path) in [
-                (false, tr!(picker.windows), "icons/window.svg"),
-                (true, tr!(picker.screens), "icons/monitor.svg"),
-            ] {
+        let mut browser = div().flex_1().min_h_0().flex().flex_col();
+        if !system {
+            let mut tabs = div().flex().items_center().gap_2();
+            for (screen, label) in [(false, tr!(picker.windows)), (true, tr!(picker.screens))] {
                 let selected = screen == self.source_tab_screen;
                 let count = self
                     .sources
                     .iter()
-                    .filter(|source| (source.kind == Kind::Screen) == screen)
+                    .filter(|s| s.kind == source_kind(screen))
                     .count();
+                let color = if selected { SUNK } else { FG };
                 tabs = tabs.child(
                     div()
                         .id(("source-tab", usize::from(screen)))
-                        .h_full()
-                        .px_3()
-                        .rounded(px(6.))
+                        .h(px(40.))
+                        .px_4()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(if selected { FG } else { CONTROL_LINE }))
+                        .bg(rgb(if selected { FG } else { BG }))
                         .flex()
                         .items_center()
                         .gap_2()
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(rgb(if selected { FG } else { MUTED }))
-                        .when(selected, |tab| tab.bg(rgb(PANEL)))
-                        .when(disabled, |tab| tab.opacity(0.5).cursor_default())
-                        .child(icon(path, 15., if selected { FG } else { MUTED }))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(color))
+                        .child(icon(source_icon(source_kind(screen)), 17., color))
                         .child(label)
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(rgb(MUTED))
-                                .child(count.to_string()),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.starting || this.loading_sources {
-                                return;
-                            }
-                            this.source_tab_screen = screen;
-                            this.source_page = 0;
-                            this.selected_source = this
-                                .sources
-                                .iter()
-                                .position(|source| (source.kind == Kind::Screen) == screen);
-                            this.update_audio_for_source();
-                            cx.notify();
-                        })),
+                        .when(!self.loading_sources, |tab| tab.child(count.to_string()))
+                        .when(!disabled, |tab| {
+                            tab.map(keyboard_control)
+                                .cursor_pointer()
+                                .hover(|style| style.border_color(rgb(FG)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.source_tab_screen != screen {
+                                        this.source_tab_screen = screen;
+                                        this.source_page = 0;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
                 );
             }
-            sources = sources.child(
+            browser = browser.child(
                 div()
-                    .h(px(36.))
+                    .px(px(padding))
+                    .pb_4()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
                     .child(tabs)
-                    .child(
-                        button_with_icon(
-                            "refresh",
-                            tr!(common.refresh),
-                            "icons/refresh.svg",
-                            false,
-                        )
-                        .h(px(34.))
-                        .px_3()
-                        .text_size(px(11.))
-                        .when(disabled, |button| button.opacity(0.45))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.starting && !this.loading_sources {
-                                this.choose_source(cx);
-                            }
-                        })),
-                    ),
+                    .child(self.refresh_sources_button(disabled, cx)),
             );
         }
-        if self.loading_sources {
-            sources = sources.child(
+        let mut grid = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .mx(px(padding))
+            .mb_4()
+            .flex()
+            .flex_col()
+            .gap_3();
+        if self.loading_sources || choices.is_empty() {
+            grid = grid.child(
                 div()
                     .flex_1()
-                    .min_h_0()
-                    .rounded(px(10.))
+                    .rounded(px(12.))
                     .bg(rgb(SUNK))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap_3()
                     .text_color(rgb(MUTED))
-                    .child(tr!(picker.loading_sources)),
+                    .child(icon(source_icon(kind), 32., MUTED))
+                    .child(if self.loading_sources {
+                        tr!(picker.loading_sources)
+                    } else if system {
+                        tr!(picker.system_failed)
+                    } else if self.source_tab_screen {
+                        tr!(picker.no_screens)
+                    } else {
+                        tr!(picker.no_sources)
+                    })
+                    .when(system && !self.loading_sources, |well| {
+                        well.child(self.refresh_sources_button(false, cx))
+                    }),
             );
-        } else if crate::capture::uses_system_picker() {
-            sources = sources.child(
+        } else {
+            for row in 0..2 {
+                let mut line = div().flex_1().min_h_0().min_w_0().flex().gap_3();
+                for col in 0..columns {
+                    line = if let Some((index, source)) =
+                        choices.get(page * page_size + row * columns + col)
+                    {
+                        line.child(self.source_card(*index, source, compact, cx))
+                    } else {
+                        line.child(div().flex_1().min_w_0())
+                    };
+                }
+                grid = grid.child(line);
+            }
+        }
+        let footer = self
+            .picker_footer(padding)
+            .when(!system && !self.loading_sources, |row| {
+                row.child(div().text_sm().text_color(rgb(MUTED)).child(
+                    crate::locale::source_range(
+                        self.source_tab_screen,
+                        page * page_size + 1,
+                        ((page + 1) * page_size).min(choices.len()),
+                        choices.len(),
+                    ),
+                ))
+                .when(pages > 1, |row| {
+                    row.child(self.source_page_button(false, page, pages, cx))
+                        .child(div().text_sm().child(format!("{} / {pages}", page + 1)))
+                        .child(self.source_page_button(true, page, pages, cx))
+                })
+            })
+            .child(div().flex_1())
+            .child(self.cancel_button(cx));
+        browser.child(grid).child(footer)
+    }
+
+    fn refresh_sources_button(&self, disabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        button_with_icon("refresh", tr!(common.refresh), "icons/refresh.svg", false)
+            .when(disabled, disabled_button)
+            .when(!disabled, |button| {
+                button.on_click(cx.listener(|this, _, _, cx| this.choose_source(cx)))
+            })
+    }
+
+    fn source_card(
+        &self,
+        index: usize,
+        source: &Source,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let request = self.source_request;
+        div()
+            .id(("source", index))
+            .map(keyboard_control)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(CONTROL_LINE))
+            .bg(rgb(SUNK))
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|card| card.bg(rgb(PANEL)).border_color(rgb(FG)))
+            .child(self.preview(index, source))
+            .child(
+                div()
+                    .h(px(if compact { 38. } else { 46. }))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(source_icon(source.kind), 17., MUTED))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .child(source.name.clone()),
+                    )
+                    .child(icon("icons/next.svg", 16., MUTED)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.starting
+                    || this.loading_sources
+                    || this.source_request != request
+                    || !this.picker
+                {
+                    return;
+                }
+                this.selected_source = Some(index);
+                this.error = None;
+                this.update_audio_for_source();
+                window.focus(&this.picker_focus);
+                cx.notify();
+            }))
+    }
+
+    fn preview(&self, index: usize, source: &Source) -> Div {
+        let well = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(self.selected_source == Some(index), |well| {
+                well.rounded(px(12.))
+            })
+            .overflow_hidden()
+            .bg(rgb(STAGE))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2();
+        if let Some(image) = self.source_previews.get(&index) {
+            well.child(
+                img(image.clone())
+                    .size_full()
+                    .when(self.selected_source == Some(index), |image| {
+                        image.rounded(px(12.))
+                    })
+                    .object_fit(ObjectFit::Contain),
+            )
+        } else {
+            let unavailable = self.source_preview_done.contains(&index) || self.starting;
+            // On X11 every item lacks a thumbnail. Give the full explanation
+            // once on review instead of repeating an error across the grid.
+            well.child(icon(source_icon(source.kind), 30., MUTED)).when(
+                !unavailable || self.selected_source == Some(index),
+                |well| {
+                    well.child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(
+                        if unavailable {
+                            tr!(picker.unavailable)
+                        } else {
+                            tr!(picker.loading)
+                        },
+                    ))
+                },
+            )
+        }
+    }
+
+    fn review_preview(
+        &self,
+        index: usize,
+        source: &Source,
+        system: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let column = div().flex_1().min_w_0().min_h_0().flex().flex_col().gap_3();
+        if system {
+            return column.child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(SUNK))
-                    .p_6()
+                    .bg(rgb(STAGE))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .gap_4()
-                    .child(icon(
-                        "icons/window.svg",
-                        if compact { 44. } else { 64. },
-                        MUTED,
-                    ))
+                    .p_5()
+                    .child(icon("icons/window.svg", 48., FG))
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(19.))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_center()
                             .child(tr!(picker.system_title)),
                     )
                     .child(
                         div()
-                            .max_w(px(340.))
+                            .max_w(px(360.))
                             .text_sm()
-                            .line_height(px(21.))
+                            .line_height(px(22.))
                             .text_center()
                             .text_color(rgb(MUTED))
                             .child(tr!(picker.system_help)),
                     ),
             );
-        } else if choices.is_empty() {
-            sources = sources.child(
+        }
+        column
+            .child(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .rounded(px(10.))
-                    .bg(rgb(SUNK))
-                    .p_6()
+                    .rounded(px(12.))
+                    .overflow_hidden()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(tr!(picker.no_sources)),
-            );
-        } else {
-            let visible: Vec<_> = choices
-                .iter()
-                .skip(page * page_size)
-                .take(page_size)
-                .collect();
-            let mut rows = div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(10.));
-            for row in 0..2 {
-                let mut line = div().flex_1().min_h_0().min_w_0().flex().gap(px(10.));
-                for col in 0..columns {
-                    if let Some((index, source)) = visible.get(row * columns + col) {
-                        let index = *index;
-                        let selected = self.selected_source == Some(index);
-                        let source_id = source.id;
-                        let path = if kind == Kind::Screen {
-                            "icons/monitor.svg"
-                        } else {
-                            "icons/window.svg"
-                        };
-                        let preview = div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .bg(rgb(0x17191C))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when_some(self.source_previews.get(&index), |preview, image| {
-                                preview.child(
-                                    img(image.clone())
-                                        .size_full()
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                            })
-                            .when(!self.source_previews.contains_key(&index), |preview| {
-                                preview.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(icon(path, 25., MUTED))
-                                        .child(
-                                            div().text_size(px(10.)).text_color(rgb(MUTED)).child(
-                                                if self.source_preview_done.contains(&index) {
-                                                    tr!(picker.unavailable)
-                                                } else {
-                                                    tr!(picker.loading)
-                                                },
-                                            ),
-                                        ),
-                                )
-                            })
-                            .when(selected, |preview| {
-                                preview.child(
-                                    div()
-                                        .absolute()
-                                        .right_2()
-                                        .top_2()
-                                        .size(px(20.))
-                                        .rounded_full()
-                                        .bg(rgb(FG))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(icon("icons/check.svg", 13., SUNK)),
-                                )
-                            });
-                        line = line.child(
-                            div()
-                                .id(("source", index))
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .h_full()
-                                .flex()
-                                .flex_col()
-                                .rounded(px(9.))
-                                .border_1()
-                                .border_color(rgb(if selected { FG } else { LINE }))
-                                .bg(rgb(if selected { PANEL } else { SUNK }))
-                                .overflow_hidden()
-                                .cursor_pointer()
-                                .hover(|card| card.bg(rgb(PANEL)))
-                                .when(disabled, |card| card.opacity(0.5).cursor_default())
-                                .child(preview)
-                                .child(
-                                    div()
-                                        .h(px(if compact { 39. } else { 44. }))
-                                        .flex_shrink_0()
-                                        .min_w_0()
-                                        .px_3()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(icon(path, 15., MUTED))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(12.))
-                                                .truncate()
-                                                .child(source.name.clone()),
-                                        ),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.starting || this.loading_sources {
-                                        return;
-                                    }
-                                    this.selected_source = this.sources.iter().position(|source| {
-                                        source.id == source_id && source.kind == kind
-                                    });
-                                    this.update_audio_for_source();
-                                    cx.notify();
-                                })),
-                        );
-                    } else {
-                        line = line.child(div().flex_1().min_w_0());
-                    }
-                }
-                rows = rows.child(line);
-            }
-            sources = sources.child(rows);
-        }
-        if !crate::capture::uses_system_picker() {
-            let count = choices.len();
-            let label = crate::locale::source_range(
-                kind == Kind::Screen,
-                page * page_size + 1,
-                ((page + 1) * page_size).min(count),
-                count,
-            );
-            sources = sources.child(
+                    .child(self.preview(index, source)),
+            )
+            .child(
                 div()
-                    .h(px(28.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(label))
+                    .gap_3()
+                    .child(icon(source_icon(source.kind), 20., FG))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(self.source_page_button(false, page, pages, cx))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("{} / {pages}", page + 1)),
-                            )
-                            .child(self.source_page_button(true, page, pages, cx)),
-                    ),
-            );
-        }
-
-        let mut settings = div()
-            .id("sharing-settings")
-            .overflow_y_scroll()
-            .w(px(side_width))
-            .flex_shrink_0()
-            .min_h_0()
-            .min_w_0()
-            .border_l_1()
-            .border_color(rgb(LINE))
-            .pl(px(if compact { 18. } else { 22. }))
-            .flex()
-            .flex_col()
-            .gap(px(if compact { 9. } else { 12. }));
-        if cfg!(target_os = "windows") {
-            settings = settings.child(self.audio_options(compact, cx));
-        } else {
-            settings = settings.child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_color(rgb(MUTED))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(icon("icons/mute.svg", 16., MUTED))
-                            .child(div().text_size(px(12.)).child(tr!(picker.video_only))),
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_normal()
+                            .line_height(px(20.))
+                            .line_clamp(2)
+                            .child(source.name.clone()),
                     )
                     .child(
-                        div()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .whitespace_normal()
-                            .child(tr!(picker.video_only_help)),
+                        button("back-to-sources", tr!(picker.change_source), false)
+                            .when(self.starting, disabled_button)
+                            .when(!self.starting, |button| {
+                                button.on_click(
+                                    cx.listener(|this, _, _, cx| this.back_to_sources(cx)),
+                                )
+                            }),
                     ),
-            );
-        }
-        settings = settings.child(div().h(px(1.)).flex_shrink_0().bg(rgb(LINE)));
-        settings = settings.child(self.quality_choices(compact, cx));
-        let can_start = !disabled && self.selected_source.is_some() && self.audio_selection_ready();
-        let selected = self.selected_source.and_then(|i| self.sources.get(i));
-        let audio_label = if self.audio_selection == audio_selection::Selection::Off
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .line_height(px(20.))
+                    .whitespace_normal()
+                    .text_color(rgb(if source.kind == Kind::Screen {
+                        WARN
+                    } else {
+                        MUTED
+                    }))
+                    .child(if source.kind == Kind::Screen {
+                        tr!(picker.entire_screen)
+                    } else {
+                        tr!(picker.one_window_only)
+                    }),
+            )
+    }
+
+    fn picker_footer(&self, padding: f32) -> Div {
+        div()
+            .h(px(76.))
+            .flex_shrink_0()
+            .px(px(padding))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .flex()
+            .items_center()
+            .gap_3()
+    }
+
+    fn cancel_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        quiet_button("cancel-picker", tr!(common.cancel))
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_picker(cx)))
+    }
+
+    fn review_footer(&self, padding: f32, system: bool, cx: &mut Context<Self>) -> Div {
+        let ready = self.can_share();
+        let audio = if self.audio_selection == audio_selection::Selection::Off
             || !cfg!(target_os = "windows")
         {
             tr!(picker.silent).to_owned()
@@ -511,24 +699,16 @@ impl Telinha {
         } else {
             tr!(picker.select_audio).to_owned()
         };
-        let footer = div()
-            .h(px(if compact { 76. } else { 82. }))
-            .flex_shrink_0()
-            .px(px(padding))
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .flex()
-            .items_center()
-            .gap_4()
-            .child(icon(
-                if selected.is_some_and(|s| s.kind == Kind::Screen) {
-                    "icons/monitor.svg"
-                } else {
-                    "icons/window.svg"
-                },
-                20.,
-                MUTED,
-            ))
+        let action = if self.starting {
+            tr!(picker.preparing)
+        } else if system {
+            tr!(picker.choose_system)
+        } else if self.publishing.is_some() {
+            tr!(picker.switch)
+        } else {
+            tr!(picker.start)
+        };
+        self.picker_footer(padding)
             .child(
                 div()
                     .flex_1()
@@ -538,84 +718,47 @@ impl Telinha {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .truncate()
-                            .child(
-                                selected
-                                    .map(|s| s.name.clone())
-                                    .unwrap_or_else(|| tr!(picker.select_source).into()),
-                            ),
+                            .child(if self.publishing.is_some() {
+                                tr!(picker.switch_help)
+                            } else if system {
+                                tr!(picker.system_hint)
+                            } else {
+                                tr!(picker.review_help)
+                            }),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .text_color(rgb(MUTED))
+                            .text_size(px(13.))
+                            .text_color(rgb(if self.audio_selection_ready() {
+                                MUTED
+                            } else {
+                                WARN
+                            }))
                             .truncate()
-                            .child(format!("{} · {audio_label}", self.picker_quality.label())),
+                            .child(format!("{} · {audio}", self.picker_quality.label())),
                     ),
             )
-            .child(
-                quiet_button("cancel-picker", tr!(common.cancel)).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        if this.starting {
-                            let _ = this.backend.commands.send(Command::CancelShare);
-                            this.starting = false;
-                        }
-                        this.close_source_picker(cx);
-                        cx.notify();
-                    },
-                )),
-            )
+            .child(self.cancel_button(cx))
             .child(
                 button_with_icon(
                     "start",
-                    if self.starting {
-                        tr!(picker.preparing)
-                    } else if self.publishing.is_some() {
-                        tr!(picker.switch)
+                    action,
+                    if system {
+                        "icons/window.svg"
                     } else {
-                        tr!(picker.start)
+                        "icons/share.svg"
                     },
-                    "icons/share.svg",
                     true,
                 )
-                .h(px(42.))
-                .text_size(px(12.))
-                .when(!can_start, |button| button.opacity(0.45))
-                .on_click(cx.listener(|this, _, _, cx| this.share(cx))),
-            );
-        let mut picker = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(title)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .px(px(padding))
-                    .pb(px(if compact { 16. } else { 20. }))
-                    .flex()
-                    .gap(px(if compact { 20. } else { 24. }))
-                    .child(sources)
-                    .child(settings),
+                .h(px(44.))
+                .when(!ready, disabled_button)
+                .when(ready, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.share(cx)))
+                }),
             )
-            .child(footer);
-        if self.audio_apps_open && cfg!(target_os = "windows") {
-            let menu = self.audio_app_menu(
-                compact,
-                side_width + padding + 12.,
-                if compact { 82. } else { 102. },
-                cx,
-            );
-            picker = picker.child(deferred(menu).with_priority(3));
-        }
-        picker.into_any_element()
     }
 
     fn source_page_button(
@@ -624,40 +767,31 @@ impl Telinha {
         page: usize,
         pages: usize,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Stateful<Div> {
         let disabled = self.starting
             || self.loading_sources
             || if next { page + 1 >= pages } else { page == 0 };
-        div()
-            .id(("source-page", usize::from(next)))
-            .size(px(28.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(disabled, |button| button.opacity(0.3).cursor_default())
-            .child(icon(
-                if next {
-                    "icons/next.svg"
-                } else {
-                    "icons/previous.svg"
-                },
-                14.,
-                MUTED,
-            ))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !disabled {
-                    this.source_page = if next { page + 1 } else { page - 1 };
-                    cx.notify();
-                }
+        button(
+            ("source-page", usize::from(next)),
+            if next {
+                tr!(gallery.next)
+            } else {
+                tr!(gallery.previous)
+            },
+            false,
+        )
+        .h(px(36.))
+        .px_3()
+        .when(disabled, disabled_button)
+        .when(!disabled, |button| {
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.source_page = if next { page + 1 } else { page - 1 };
+                cx.notify();
             }))
-            .into_any_element()
+        })
     }
 
-    fn audio_options(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn audio_options(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         use audio_selection::Selection;
         let disabled = self.starting || self.loading_sources;
         let can_follow = self
@@ -670,199 +804,166 @@ impl Telinha {
                         .iter()
                         .any(|app| Some(app.window_id) == source.id)
             });
-        let mut modes = div()
-            .h(px(34.))
+        let modes = [
+            (Selection::FollowWindow, tr!(picker.follow_window)),
+            (Selection::Application(None), tr!(picker.other_app)),
+            (Selection::Desktop, tr!(picker.desktop)),
+            (Selection::Off, tr!(picker.mute)),
+        ];
+        let other = matches!(self.audio_selection, Selection::Application(_));
+        let mut options = div()
             .flex_shrink_0()
-            .p(px(3.))
-            .bg(rgb(SUNK))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(rgb(LINE))
+            .min_w_0()
             .flex()
-            .gap(px(2.));
-        for (index, label) in [
-            tr!(picker.follow_window),
-            tr!(picker.other_app),
-            tr!(picker.desktop),
-            tr!(picker.mute),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = matches!(
-                (index, self.audio_selection),
-                (0, Selection::FollowWindow)
-                    | (1, Selection::Application(_))
-                    | (2, Selection::Desktop)
-                    | (3, Selection::Off)
-            );
-            let unavailable = disabled || (index == 0 && !can_follow);
-            modes = modes.child(
-                div()
-                    .id(("audio-mode", index))
-                    .flex_1()
-                    .h_full()
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(10.))
-                    .cursor_pointer()
-                    .text_color(rgb(if selected { FG } else { MUTED }))
-                    .when(selected, |button| button.bg(rgb(PANEL)))
-                    .when(unavailable, |button| button.opacity(0.4).cursor_default())
-                    .child(label)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if unavailable {
-                            return;
-                        }
-                        this.audio_selection_warning = None;
-                        this.audio_app_page = 0;
-                        this.audio_search.clear();
-                        match index {
-                            0 => {
-                                this.audio_selection = Selection::FollowWindow;
-                                this.audio_apps_open = false;
-                            }
-                            1 => {
-                                if !matches!(this.audio_selection, Selection::Application(_)) {
-                                    this.audio_selection = Selection::Application(None);
+            .flex_col()
+            .gap_2()
+            .child(section_title(tr!(picker.audio_source)));
+        for pair in modes.chunks(2) {
+            let mut line = div().flex().gap_2();
+            for &(mode, label) in pair {
+                let unavailable = mode == Selection::FollowWindow && !can_follow;
+                let selected = !unavailable
+                    && (self.audio_selection == mode
+                        || (other && mode == Selection::Application(None)));
+                let enabled = !disabled && !unavailable;
+                line = line.child(
+                    div()
+                        .id(label)
+                        .flex_1()
+                        .h(px(if compact { 36. } else { 40. }))
+                        .px_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(if selected {
+                            FG
+                        } else if unavailable {
+                            LINE
+                        } else {
+                            CONTROL_LINE
+                        }))
+                        .bg(rgb(if selected { PANEL } else { SUNK }))
+                        .text_color(rgb(if unavailable { MUTED } else { FG }))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child(check_mark(selected))
+                        .child(label)
+                        .when(enabled, |button| {
+                            button
+                                .map(keyboard_control)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(PANEL)).border_color(rgb(FG)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if mode == Selection::Application(None) {
+                                        // Browsing applications is reversible. Only a click
+                                        // on a result commits a different audio source.
+                                        this.open_audio_apps(window, cx);
+                                    } else {
+                                        this.audio_selection_warning = None;
+                                        this.audio_selection = mode;
+                                        this.audio_apps_open = false;
+                                    }
+                                    cx.notify();
+                                }))
+                        }),
+                );
+            }
+            options = options.child(line);
+        }
+        if other {
+            let label = self
+                .selected_audio_application()
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| tr!(picker.choose_app).to_owned());
+            options = options.child(
+                standard_button("audio-selected-app", false)
+                    .w_full()
+                    .px_3()
+                    .min_w_0()
+                    .child(icon("icons/window.svg", 16., MUTED))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(icon("icons/chevron.svg", 16., MUTED))
+                    .when(disabled, disabled_button)
+                    .when(!disabled, |button| {
+                        button
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.audio_apps_open {
+                                    this.audio_apps_open = false;
+                                } else {
+                                    this.open_audio_apps(window, cx);
                                 }
-                                this.audio_apps_open = true;
-                            }
-                            2 => {
-                                this.audio_selection = Selection::Desktop;
-                                this.audio_apps_open = false;
-                            }
-                            _ => {
-                                this.audio_selection = Selection::Off;
-                                this.audio_apps_open = false;
-                            }
-                        }
-                        cx.notify();
-                    })),
+                                cx.notify();
+                            }))
+                    }),
             );
         }
-        let other = matches!(self.audio_selection, Selection::Application(_));
-        let title = if self.audio_selection == Selection::Off {
-            tr!(picker.muted_title).into()
-        } else if self.audio_selection == Selection::Desktop {
-            tr!(picker.desktop_title).into()
-        } else {
-            self.selected_audio_application()
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| tr!(picker.choose_app).into())
-        };
-        let note = if self.audio_selection == Selection::Off {
-            tr!(picker.discord_voice)
-        } else if self.audio_selection == Selection::Desktop {
-            tr!(picker.desktop_note)
-        } else if other {
-            tr!(picker.app_note)
-        } else {
-            tr!(picker.window_note)
-        };
         let help = self
             .audio_selection_warning
             .unwrap_or(match self.audio_selection {
                 Selection::Off => tr!(picker.muted_help),
                 Selection::Desktop => tr!(picker.desktop_help),
+                Selection::FollowWindow if !can_follow => tr!(picker.no_window_audio),
                 Selection::FollowWindow => tr!(picker.window_help),
                 Selection::Application(_) => tr!(picker.app_help),
             });
-        div()
-            .flex_shrink_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(9.))
-            .child(
-                div()
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr!(picker.audio_source)),
-                    )
-                    .child(icon("icons/volume.svg", 15., MUTED)),
-            )
-            .child(modes)
-            .child(
-                div()
-                    .id("audio-selected-app")
-                    .h(px(if compact { 45. } else { 53. }))
-                    .flex_shrink_0()
-                    .px_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(if self.audio_apps_open { FG } else { LINE }))
-                    .bg(rgb(SUNK))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .when(other && !disabled, |button| {
-                        button.cursor_pointer().hover(|style| style.bg(rgb(PANEL)))
-                    })
-                    .child(icon(
-                        if self.audio_selection == Selection::Off {
-                            "icons/mute.svg"
-                        } else if self.audio_selection == Selection::Desktop {
-                            "icons/monitor.svg"
-                        } else {
-                            "icons/window.svg"
-                        },
-                        16.,
-                        MUTED,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(div().text_size(px(11.)).truncate().child(title))
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .text_color(rgb(MUTED))
-                                    .truncate()
-                                    .child(note),
-                            ),
-                    )
-                    .when(other, |button| {
-                        button.child(icon("icons/chevron.svg", 12., MUTED))
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if other && !disabled {
-                            this.audio_apps_open = !this.audio_apps_open;
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                div()
-                    .h(px(30.))
-                    .flex_shrink_0()
-                    .min_w_0()
-                    .text_size(px(10.))
-                    .line_height(px(15.))
-                    .whitespace_normal()
-                    .text_color(rgb(if self.audio_selection_warning.is_some() {
-                        WARN
-                    } else {
-                        MUTED
-                    }))
-                    .child(help),
-            )
-            .into_any_element()
+        options.child(
+            div()
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .whitespace_normal()
+                .text_color(rgb(if self.audio_selection_ready() {
+                    MUTED
+                } else {
+                    WARN
+                }))
+                .child(help),
+        )
+    }
+
+    fn open_audio_apps(&mut self, window: &mut Window, cx: &App) {
+        self.participants_open = false;
+        self.account_menu_open = false;
+        self.audio_search.clear();
+        self.audio_select_all = false;
+        self.audio_app_page = 0;
+        self.audio_apps_open = true;
+        self.focus_popover(window, cx);
+    }
+
+    pub(super) fn audio_search_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+        let command = key.modifiers.control || key.modifiers.platform;
+        let text = match (command, key.key.as_str()) {
+            (true, "a") => {
+                self.audio_select_all = !self.audio_search.is_empty();
+                cx.notify();
+                return;
+            }
+            (true, "v") => cx.read_from_clipboard().and_then(|item| item.text()),
+            (true, _) => return,
+            (_, "backspace" | "delete") => {
+                if !self.audio_select_all {
+                    self.audio_search.pop();
+                }
+                Some(String::new())
+            }
+            (_, "space") => Some(" ".to_owned()),
+            _ => key.key_char.clone(),
+        };
+        let Some(text) = text else {
+            return;
+        };
+        if self.audio_select_all {
+            self.audio_search.clear();
+            self.audio_select_all = false;
+        }
+        let remaining = 80usize.saturating_sub(self.audio_search.chars().count());
+        self.audio_search
+            .extend(text.chars().filter(|c| !c.is_control()).take(remaining));
+        self.audio_app_page = 0;
+        cx.notify();
     }
 
     fn audio_app_menu(
@@ -878,7 +979,7 @@ impl Telinha {
             .audio_sources
             .iter()
             .enumerate()
-            .filter(|(_, app)| app.name.to_lowercase().contains(&query))
+            .filter(|(_, app)| !self.loading_sources && app.name.to_lowercase().contains(&query))
             .collect();
         let pages = choices.len().div_ceil(4).max(1);
         let page = self.audio_app_page.min(pages - 1);
@@ -889,14 +990,15 @@ impl Telinha {
             .flex_col()
             .gap(px(2.));
         if choices.is_empty() {
-            applications =
-                applications.child(div().p_3().text_size(px(11.)).text_color(rgb(MUTED)).child(
-                    if self.audio_sources.is_empty() {
-                        tr!(picker.open_app)
-                    } else {
-                        tr!(picker.no_apps)
-                    },
-                ));
+            applications = applications.child(div().p_3().text_sm().text_color(rgb(MUTED)).child(
+                if self.loading_sources {
+                    tr!(picker.loading)
+                } else if self.audio_sources.is_empty() {
+                    tr!(picker.open_app)
+                } else {
+                    tr!(picker.no_apps)
+                },
+            ));
         }
         for (index, application) in choices.iter().skip(page * 4).take(4) {
             let key = audio_application_key(application);
@@ -904,6 +1006,7 @@ impl Telinha {
             applications = applications.child(
                 div()
                     .id(("audio-app", *index))
+                    .map(keyboard_control)
                     .h(px(if compact { 38. } else { 42. }))
                     .flex_shrink_0()
                     .min_w_0()
@@ -915,12 +1018,12 @@ impl Telinha {
                     .cursor_pointer()
                     .when(selected, |item| item.bg(rgb(PANEL)))
                     .hover(|style| style.bg(rgb(PANEL)))
-                    .child(icon("icons/window.svg", 15., MUTED))
+                    .child(icon("icons/window.svg", 17., MUTED))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .text_sm()
                             .truncate()
                             .child(application.name.clone()),
                     )
@@ -945,14 +1048,19 @@ impl Telinha {
             );
         }
         let mut pagination = div()
-            .h(px(26.))
+            .h(px(36.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
             .child(
+                self.refresh_sources_button(self.loading_sources, cx)
+                    .h(px(36.))
+                    .px_2(),
+            )
+            .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(13.))
                     .text_color(rgb(MUTED))
                     .child(crate::locale::app_count(choices.len())),
             );
@@ -960,23 +1068,18 @@ impl Telinha {
         for next in [false, true] {
             let disabled = if next { page + 1 >= pages } else { page == 0 };
             arrows = arrows.child(
-                div()
-                    .id(("audio-page", usize::from(next)))
-                    .size(px(26.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .when(disabled, |button| button.opacity(0.3).cursor_default())
+                standard_button(("audio-page", usize::from(next)), false)
+                    .size(px(36.))
+                    .px_0()
+                    .when(disabled, disabled_button)
                     .child(icon(
                         if next {
                             "icons/next.svg"
                         } else {
                             "icons/previous.svg"
                         },
-                        13.,
-                        MUTED,
+                        16.,
+                        FG,
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !disabled {
@@ -989,15 +1092,17 @@ impl Telinha {
         pagination = pagination.child(arrows);
         div()
             .id("audio-app-popover")
+            .track_focus(&self.popover_focus)
+            .occlude()
             .absolute()
             .right(px(right))
             .top(px(top))
-            .w(px(if compact { 278. } else { 294. }))
-            .p(px(10.))
+            .w(px(if compact { 344. } else { 376. }))
+            .p_3()
             .rounded(px(10.))
             .border_1()
-            .border_color(rgb(0x68707B))
-            .bg(rgb(0x292D32))
+            .border_color(rgb(CONTROL_LINE))
+            .bg(rgb(BG))
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1005,25 +1110,15 @@ impl Telinha {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .h(px(24.))
+                    .h(px(32.))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .child(section_title(tr!(picker.audio_title)))
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr!(picker.audio_title)),
-                    )
-                    .child(
-                        div()
-                            .id("close-audio-apps")
-                            .size(px(24.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .child(icon("icons/close.svg", 14., MUTED))
+                        quiet_button("close-audio-apps", tr!(common.close))
+                            .h(px(32.))
+                            .px_2()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.audio_apps_open = false;
                                 cx.notify();
@@ -1032,29 +1127,44 @@ impl Telinha {
             )
             .child(
                 div()
-                    .h(px(32.))
+                    .id("audio-search")
+                    .track_focus(&self.entry_focus)
+                    .focus(focus_style)
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.audio_select_all = false;
+                            window.focus(&this.entry_focus);
+                            cx.notify();
+                        }),
+                    )
+                    .h(px(38.))
                     .flex_shrink_0()
                     .px_2()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(CONTROL_LINE))
                     .bg(rgb(SUNK))
                     .flex()
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(icon("icons/search.svg", 14., MUTED))
+                    .child(icon("icons/search.svg", 16., MUTED))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .text_sm()
                             .truncate()
                             .text_color(rgb(if self.audio_search.is_empty() {
                                 MUTED
                             } else {
                                 FG
                             }))
+                            .when(self.audio_select_all, |text| {
+                                text.bg(rgb(FOCUS)).text_color(rgb(STAGE))
+                            })
                             .child(if self.audio_search.is_empty() {
                                 tr!(picker.search).into()
                             } else {
@@ -1066,10 +1176,58 @@ impl Telinha {
             .child(pagination)
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(13.))
                     .text_color(rgb(MUTED))
                     .child(tr!(picker.excludes)),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, Source, review_source};
+
+    fn source(id: u64, kind: Kind) -> Source {
+        Source {
+            id: Some(id),
+            name: "Telinha".into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn a_source_list_never_selects_a_real_window_or_screen_on_its_own() {
+        let choices = [source(1, Kind::Window), source(2, Kind::Screen)];
+        assert_eq!(review_source(None, &choices, false), None);
+        assert_eq!(review_source(None, &choices, true), None);
+        assert_eq!(review_source(None, &choices[1..], false), None);
+    }
+
+    #[test]
+    fn refreshing_cannot_silently_switch_the_source() {
+        let selected = source(2, Kind::Window);
+        let choices = [
+            source(2, Kind::Screen),
+            source(1, Kind::Window),
+            source(2, Kind::Window),
+        ];
+        assert_eq!(review_source(Some(&selected), &choices, false), Some(2));
+        assert_eq!(review_source(Some(&selected), &choices[..2], false), None);
+        assert_eq!(review_source(Some(&selected), &[], false), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn native_sharing_still_requires_the_system_chooser() {
+        let portal = Source {
+            id: None,
+            name: String::new(),
+            kind: Kind::Generic,
+        };
+        let choices = [source(2, Kind::Window), portal];
+        assert_eq!(review_source(None, &choices, true), Some(1));
+        assert_eq!(review_source(None, &choices, false), None);
+        assert_eq!(review_source(Some(&choices[1]), &choices, false), None);
     }
 }

@@ -3,6 +3,8 @@ use std::ops::Range;
 
 pub(super) struct GuestPrompt {
     pub(super) code: RoomCode,
+    pub(super) focus_requested: bool,
+    creating: bool,
     input: crate::guest::NameInput,
     error: Option<String>,
     line: Option<ShapedLine>,
@@ -12,13 +14,23 @@ pub(super) struct GuestPrompt {
 }
 
 impl Telinha {
-    pub(super) fn ask_guest_name(&mut self, code: RoomCode, cx: &mut Context<Self>) {
+    pub(super) fn ask_guest_name(&mut self, invitation: Option<RoomCode>, cx: &mut Context<Self>) {
+        let creating = invitation.is_none();
+        let code = invitation.unwrap_or_else(RoomCode::generate);
         if let Some(prompt) = &mut self.guest_prompt {
             // A newer invitation changes the destination, not the name being typed.
             prompt.code = code;
+            prompt.creating = creating;
         } else {
+            self.close_quality_menu();
+            self.account_menu_open = false;
+            self.participants_open = false;
+            self.audio_apps_open = false;
+            self.popover_trigger = None;
             self.guest_prompt = Some(GuestPrompt {
                 code,
+                focus_requested: true,
+                creating,
                 input: crate::guest::NameInput::new(self.guest_name.clone().unwrap_or_default()),
                 error: None,
                 line: None,
@@ -34,9 +46,11 @@ impl Telinha {
     fn cancel_guest_name(&mut self, cx: &mut Context<Self>) {
         if let Some(prompt) = self.guest_prompt.take()
             && self.connection == Connection::Home
+            && !prompt.creating
         {
             self.input = prompt.code.as_str().to_owned();
-            self.cursor = self.input.len().min(11);
+            self.cursor = self.input.len();
+            self.code_error = None;
             self.select_all = false;
         }
         cx.notify();
@@ -88,7 +102,7 @@ impl Telinha {
             return;
         };
         // Let the platform finish an IME composition before Enter submits.
-        if prompt.input.marked.is_some() {
+        if !self.entry_focus.is_focused(window) || prompt.input.marked.is_some() {
             return;
         }
         let mut handled = true;
@@ -185,6 +199,8 @@ impl Telinha {
         let view = cx.entity();
         let field = div()
             .id("guest-name-input")
+            .track_focus(&self.entry_focus)
+            .focus(focus_style)
             .w_full()
             .h(px(54.))
             .px_4()
@@ -192,7 +208,7 @@ impl Telinha {
             .rounded(px(9.))
             .bg(rgb(SUNK))
             .border_1()
-            .border_color(rgb(if error.is_some() { WARN } else { FG }))
+            .border_color(rgb(if error.is_some() { WARN } else { CONTROL_LINE }))
             .text_size(px(18.))
             .line_height(px(24.))
             .cursor(CursorStyle::IBeam)
@@ -205,7 +221,7 @@ impl Telinha {
                         prompt.input.move_to(at, event.modifiers.shift);
                         prompt.selecting = true;
                     }
-                    window.focus(&this.focus);
+                    window.focus(&this.entry_focus);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -250,7 +266,7 @@ impl Telinha {
                                 return;
                             };
                             (
-                                app.focus.clone(),
+                                app.entry_focus.clone(),
                                 prompt.input.text.clone(),
                                 prompt.input.selection.clone(),
                                 prompt.input.cursor(),
@@ -376,12 +392,13 @@ impl Telinha {
                             .child(icon("icons/people.svg", 25., FG)),
                     )
                     .child(heading(tr!(guest.title)))
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .line_height(px(22.))
-                            .child(tr!(guest.description)),
-                    )
+                    .child(div().text_color(rgb(MUTED)).line_height(px(22.)).child(
+                        if prompt.creating {
+                            tr!(guest.create_description).to_owned()
+                        } else {
+                            tr!(guest.description, code = prompt.code.grouped())
+                        },
+                    ))
                     .child(
                         div()
                             .mt_2()
@@ -416,7 +433,7 @@ impl Telinha {
                     })
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(13.))
                             .text_color(rgb(MUTED))
                             .line_height(px(19.))
                             .child(tr!(guest.remember)),
@@ -428,7 +445,16 @@ impl Telinha {
                             .items_center()
                             .gap_3()
                             .child(
-                                button("guest-name-confirm", tr!(guest.join), true).on_click(
+                                button(
+                                    "guest-name-confirm",
+                                    if prompt.creating {
+                                        tr!(home.create)
+                                    } else {
+                                        tr!(guest.join)
+                                    },
+                                    true,
+                                )
+                                .on_click(
                                     cx.listener(|this, _, _, cx| this.confirm_guest_name(cx)),
                                 ),
                             )

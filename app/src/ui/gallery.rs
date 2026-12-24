@@ -41,6 +41,36 @@ impl Telinha {
             && page_range(self.gallery_page, self.tile_count()).contains(&self.streams.len())
     }
 
+    // Only sample the stage. Capturing a camera, a screen preview or an
+    // off-page tile in the background is not evidence of video playback.
+    #[cfg(target_os = "windows")]
+    pub(super) fn visible_video_frames(&self) -> [Option<usize>; GALLERY_PAGE_SIZE] {
+        let mut frames = [None; GALLERY_PAGE_SIZE];
+        if self.gallery || self.cameras_only() {
+            for (slot, tile) in frames.iter_mut().zip(self.visible_tiles()) {
+                let image = match tile {
+                    Tile::Screen(s) => self.screen_images.get(&s.id),
+                    Tile::OwnScreen => self.local_preview_image.as_ref(),
+                    Tile::Camera(c) => self.camera_images.get(&c.id),
+                    Tile::OwnCamera(id) => self.camera_images.get(id),
+                };
+                *slot = image.map(|image| image.id.0);
+            }
+        } else {
+            let image = if self.camera_focus.participant().is_some() {
+                self.camera_focus
+                    .track()
+                    .and_then(|id| self.camera_images.get(id))
+            } else if self.local_preview {
+                self.local_preview_image.as_ref()
+            } else {
+                self.image.as_ref()
+            };
+            frames[0] = image.map(|image| image.id.0);
+        }
+        frames
+    }
+
     pub(super) fn refresh_watch_plan(&mut self, cx: &mut Context<Self>) {
         self.gallery_page =
             page_range(self.gallery_page, self.tile_count()).start / GALLERY_PAGE_SIZE;
@@ -146,7 +176,6 @@ impl Telinha {
     fn gallery_screen_tile(
         &self,
         stream: Option<&RemoteStream>,
-        height: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = stream.map(|s| s.id.clone());
@@ -167,19 +196,23 @@ impl Telinha {
                     None
                 }
             });
-        let mut tile = div()
+        let tile = div()
             .id(SharedString::from(format!(
                 "gallery-screen-{}",
                 id.as_deref().unwrap_or("own")
             )))
+            .map(keyboard_control)
             .relative()
+            .flex()
+            .flex_col()
             .min_w_0()
-            .h(px(height))
+            .h_full()
+            .min_h_0()
             .overflow_hidden()
             .rounded(px(10.))
             .border_1()
-            .border_color(rgb(if active { FG } else { LINE }))
-            .bg(rgb(0x17181A))
+            .border_color(rgb(if active { FG } else { CONTROL_LINE }))
+            .bg(rgb(SUNK))
             .cursor_pointer()
             .hover(|s| s.border_color(rgb(FG)))
             .on_click(cx.listener({
@@ -192,87 +225,83 @@ impl Telinha {
                     }
                 }
             }));
-        tile = if let Some(image) = image {
-            tile.child(
+        let video = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2();
+        let video = if let Some(image) = image {
+            video.child(
                 img(image.clone())
                     .size_full()
+                    .min_h_0()
+                    .rounded(px(8.))
                     .object_fit(ObjectFit::Contain),
             )
         } else {
-            tile.child(
+            video
+                .child(icon("icons/monitor.svg", 28., MUTED))
+                .when(dismissed, |tile| tile.child(tr!(gallery.watch)))
+        };
+        tile.child(video)
+            .child(
                 div()
-                    .size_full()
+                    .flex_shrink_0()
+                    .h(px(44.))
+                    .px_3()
                     .flex()
                     .items_center()
-                    .justify_center()
                     .gap_2()
-                    .child(icon("icons/monitor.svg", 28., MUTED))
-                    .when(dismissed, |tile| tile.child(tr!(gallery.watch))),
-            )
-        };
-        if let Some(id) = id.as_deref().filter(|_| !dismissed) {
-            tile = tile.child(
-                div()
-                    .absolute()
-                    .top_2()
-                    .right_2()
-                    .child(self.stop_watching_button(id, cx)),
-            );
-        }
-        tile.child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .h(px(38.))
-                .px_3()
-                .bg(gpui::rgba(0x17181AE6))
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(icon(
-                    if active {
-                        "icons/volume.svg"
-                    } else if id.is_none() {
-                        "icons/mute.svg"
-                    } else {
-                        "icons/monitor.svg"
-                    },
-                    15.,
-                    if active { FG } else { MUTED },
-                ))
-                .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
-                .child(
-                    button_with_icon(
-                        SharedString::from(format!(
-                            "gallery-expand-{}",
-                            id.as_deref().unwrap_or("own")
-                        )),
-                        "",
-                        "icons/fullscreen.svg",
-                        false,
-                    )
-                    .size(px(30.))
-                    .px_0()
-                    .bg(gpui::rgba(0))
-                    .border_color(gpui::rgba(0))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(id) = &id {
-                            this.select_stream(Some(id.clone()), cx);
+                    .child(icon(
+                        if active {
+                            "icons/volume.svg"
+                        } else if id.is_none() {
+                            "icons/mute.svg"
                         } else {
-                            this.set_local_preview(true, cx);
-                        }
-                        if !this.fullscreen {
-                            window.toggle_fullscreen();
-                            this.fullscreen = true;
-                        }
-                        cx.notify();
-                    })),
-                ),
-        )
-        .into_any_element()
+                            "icons/monitor.svg"
+                        },
+                        15.,
+                        if active { FG } else { MUTED },
+                    ))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
+                    .when_some(id.as_deref().filter(|_| !dismissed), |row, stream_id| {
+                        row.child(self.stop_watching_button(stream_id, cx).h(px(32.)).px_2())
+                    })
+                    .child(
+                        button_with_icon(
+                            SharedString::from(format!(
+                                "gallery-expand-{}",
+                                id.as_deref().unwrap_or("own")
+                            )),
+                            "",
+                            "icons/fullscreen.svg",
+                            false,
+                        )
+                        .size(px(34.))
+                        .px_0()
+                        .bg(gpui::rgba(0))
+                        .border_color(gpui::rgba(0))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(id) = &id {
+                                    this.select_stream(Some(id.clone()), cx);
+                                } else {
+                                    this.set_local_preview(true, cx);
+                                }
+                                if !this.fullscreen {
+                                    window.toggle_fullscreen();
+                                    this.fullscreen = true;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(super) fn gallery_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -288,34 +317,37 @@ impl Telinha {
         }
         let columns = if count == 1 { 1 } else { 2 };
         let rows = count.div_ceil(columns);
-        let available = f32::from(window.viewport_size().height)
-            - if self.fullscreen { 90. } else { 160. }
-            - if total > GALLERY_PAGE_SIZE { 44. } else { 0. };
-        let height = (available / rows as f32 - 12.).clamp(140., 540.);
+        // Divide the actual remaining stage area after banners and controls.
+        // Fullscreen controls are an overlay instead of a layout sibling.
         let mut grid = div()
             .id("video-gallery")
             .flex_1()
             .w_full()
             .min_h_0()
             .min_w_0()
-            .overflow_y_scroll()
             .p_3()
             .grid()
             .grid_cols(columns as u16)
+            .grid_rows(rows as u16)
             .gap_3();
         for tile in self.visible_tiles() {
             grid = grid.child(match tile {
-                Tile::Screen(s) => self.gallery_screen_tile(Some(s), height, cx),
-                Tile::OwnScreen => self.gallery_screen_tile(None, height, cx),
-                Tile::Camera(c) => {
-                    self.camera_tile(&c.id, &c.title, c.avatar_url.as_deref(), false, height, cx)
-                }
+                Tile::Screen(s) => self.gallery_screen_tile(Some(s), cx),
+                Tile::OwnScreen => self.gallery_screen_tile(None, cx),
+                Tile::Camera(c) => self.camera_tile(
+                    &c.id,
+                    &c.title,
+                    c.avatar_url.as_deref(),
+                    false,
+                    relative(1.),
+                    cx,
+                ),
                 Tile::OwnCamera(id) => self.camera_tile(
                     id,
                     tr!(common.you),
                     self.account.as_ref().map(|a| a.avatar_url.as_str()),
                     true,
-                    height,
+                    relative(1.),
                     cx,
                 ),
             });
@@ -326,6 +358,9 @@ impl Telinha {
             .flex()
             .flex_col()
             .size_full()
+            .when(self.fullscreen && self.controls_visible, |view| {
+                view.pb(px(self.overlay_bottom(window) - 8.))
+            })
             .child(grid)
             .when(pages > 1, |view| {
                 view.child(

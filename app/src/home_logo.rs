@@ -1,11 +1,49 @@
+use chrono::{Datelike, Local, NaiveDate};
 use gpui::{prelude::*, *};
 use std::time::Duration;
 
-// Geometry and colors match app/assets/icon.svg. Only the display moves;
-// the case and stem stay still, including when the display changes color.
-pub fn home_logo(size: f32) -> impl IntoElement {
-    let scale = size / 96.;
+pub fn holiday_today() -> bool {
+    christmas(Local::now().date_naive())
+}
+
+fn christmas(date: NaiveDate) -> bool {
+    date.month() == 12 && matches!(date.day(), 24 | 25)
+}
+
+fn hat(width: f32, left: f32, top: f32) -> impl IntoElement {
+    // GPUI can interpret a bare file name as a URI. This asset is local.
+    img(ImageSource::Resource(Resource::Embedded(
+        "holiday-hat.svg".into(),
+    )))
+    .absolute()
+    .left(px(left))
+    .top(px(top))
+    .w(px(width))
+    .h(px(width * 88. / 120.))
+}
+
+pub fn wordmark(width: f32, holiday: bool) -> impl IntoElement {
     div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(width))
+        .h(px(width * 100. / 336.))
+        .child(
+            svg()
+                .path("logo.svg")
+                .size_full()
+                .text_color(rgb(super::ui::FG)),
+        )
+        .when(holiday, |mark| {
+            mark.child(hat(width * 0.31, -width * 0.058, -width * 0.13))
+        })
+}
+
+// Keep the outline and screen geometry of icon.svg. A single power-on
+// avoids a looping flash or showing a false live signal on the home screen.
+pub fn home_logo(size: f32, holiday: bool) -> impl IntoElement {
+    let scale = size / 96.;
+    let case = div()
         .relative()
         .flex_shrink_0()
         .size(px(size))
@@ -22,20 +60,9 @@ pub fn home_logo(size: f32) -> impl IntoElement {
         )
         .with_animation(
             "home-logo-power",
-            Animation::new(Duration::from_millis(5600)).repeat(),
+            Animation::new(Duration::from_millis(320)),
             move |logo, progress| {
-                // A brief TV-like closing/opening motion separates two long,
-                // quiet holds. The loop begins and ends in the same white state.
-                let (height, live) = match progress {
-                    p if p < 0.18 => (1., false),
-                    p if p < 0.24 => (1. - ease_in_out((p - 0.18) / 0.06), false),
-                    p if p < 0.32 => (ease_in_out((p - 0.24) / 0.08), true),
-                    p if p < 0.66 => (1., true),
-                    p if p < 0.72 => (1. - ease_in_out((p - 0.66) / 0.06), true),
-                    p if p < 0.80 => (ease_in_out((p - 0.72) / 0.08), false),
-                    _ => (1., false),
-                };
-                let height = 27. * scale * height;
+                let height = 27. * scale * ease_in_out(progress);
                 logo.child(
                     div()
                         .absolute()
@@ -44,8 +71,42 @@ pub fn home_logo(size: f32) -> impl IntoElement {
                         .w(px(44. * scale))
                         .h(px(height))
                         .rounded(px((5. * scale).min(height / 2.)))
-                        .bg(rgb(if live { 0xF0443A } else { 0xF2F2F0 })),
+                        .bg(rgb(0xF2F2F0)),
                 )
             },
-        )
+        );
+    div()
+        .relative()
+        .flex_shrink_0()
+        .size(px(size))
+        .child(case)
+        .when(holiday, |logo| {
+            // The brim rests on the right corner, with the pom-pom just outside.
+            logo.child(hat(size * 0.86, size * 0.30, -size * 0.435))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::christmas;
+    use chrono::NaiveDate;
+
+    #[test]
+    fn hat_is_only_for_christmas_eve_and_christmas_day() {
+        for year in [2026, 2027] {
+            for (month, day, show) in [
+                (11, 24, false),
+                (12, 23, false),
+                (12, 24, true),
+                (12, 25, true),
+                (12, 26, false),
+                (1, 1, false),
+            ] {
+                assert_eq!(
+                    christmas(NaiveDate::from_ymd_opt(year, month, day).unwrap()),
+                    show
+                );
+            }
+        }
+    }
 }

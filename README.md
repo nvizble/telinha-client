@@ -25,6 +25,43 @@ site e o painel administrativo são mantidos separadamente. O app se conecta a
 `https://telinha.tech` por padrão; nenhum segredo de infraestrutura é necessário
 para compilar. As funções online dependem da disponibilidade desse serviço.
 
+## Usar o cliente
+
+Entre com o Discord para encontrar sua call ou use a área de convites para
+criar uma sessão ou entrar pelo link ou código de 12 caracteres, mesmo sem conta.
+Entrar na sessão não liga a webcam nem compartilha a tela.
+
+Em **Compartilhar tela**, escolha uma janela ou tela, revise a qualidade e
+confirme a transmissão. No Windows, confira também a origem do áudio.
+Ao compartilhar uma tela inteira, escolha um aplicativo, **Som do PC**
+ou **Sem áudio**. No macOS e no Wayland, escolha a qualidade e use
+**Escolher no sistema** para selecionar e confirmar o que será exibido.
+
+- **Tab** e **Shift + Tab** percorrem os controles. **Enter** ou **Espaço**
+  acionam o botão em foco.
+- **Esc** fecha o menu, volta à lista de fontes ou cancela a seleção.
+- **Ctrl + V** (ou **⌘ + V** no Mac) cola o convite na tela inicial.
+- No controle de volume, as setas ajustam 5 pontos percentuais por vez.
+  **Home** silencia e **End** ajusta para 100%.
+
+No Windows, a Telinha mantém a tela ligada enquanto há vídeo em reprodução
+em tela cheia, inclusive na galeria. Ao minimizar a janela, sair da tela
+cheia ou interromper o vídeo, o tempo de inatividade configurado no Windows
+volta a contar normalmente. O app não altera o plano de energia.
+
+## Marca e comunidade
+
+O gorro aparece na marca dentro do app em 24 e 25 de dezembro, conforme a
+data local. O cliente verifica a data também enquanto fica aberto.
+
+O botão [Discord oficial](https://discord.gg/XQp95SCcM) na tela inicial
+abre o convite do servidor da Telinha. É possível abrir o convite sem
+fazer login no app nem instalar o bot na sua call.
+
+Para usar outro convite em uma compilação própria, defina
+`TELINHA_DISCORD_INVITE` com um link HTTPS de `discord.gg` ou
+`discord.com/invite/`. Um valor vazio ou inválido oculta o botão.
+
 ## Compilar no macOS
 
 Requisitos: macOS 14 ou posterior, Git, Rust instalado com rustup, Python 3.11+

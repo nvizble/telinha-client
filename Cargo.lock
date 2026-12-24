@@ -6762,6 +6762,7 @@ dependencies = [
  "async-channel 2.5.0",
  "axum",
  "cc",
+ "chrono",
  "cpal",
  "embed-resource",
  "futures-util",
