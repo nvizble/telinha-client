@@ -35,11 +35,20 @@ fn quality_labels(
 }
 
 impl Telinha {
-    pub(super) fn top(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let compact = window.viewport_size().width < px(1040.);
-        let mut context = div().flex().flex_col().min_w_0().gap(px(2.));
-        if let Some(call) = &self.auto_join.active {
-            context = context
+    pub(super) fn top(&self, cx: &mut Context<Self>) -> AnyElement {
+        // In a new room these same actions are already in the center of the stage.
+        let show_invite = self.picker
+            || self.camera_picker
+            || self.publishing.is_some()
+            || self.auto_join.active.is_some()
+            || self.participants.len() > 1
+            || self.has_playback();
+        let context = if let Some(call) = &self.auto_join.active {
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap(px(2.))
                 .child(
                     div()
                         .text_sm()
@@ -49,32 +58,52 @@ impl Telinha {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(13.))
                         .text_color(rgb(MUTED))
                         .truncate()
                         .child(call.guild_name.clone()),
-                );
-        } else {
-            context = context
-                .child(
-                    div()
-                        .font_family(mono())
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(
-                            self.room
-                                .as_ref()
-                                .map(RoomCode::grouped)
-                                .unwrap_or_default(),
-                        ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(tr!(stage.link_session)),
-                );
-        }
+        } else if show_invite && let Some(room) = &self.room {
+            div().flex().child(
+                div()
+                    .id("header-copy-code")
+                    .map(keyboard_control)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .h(px(44.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(PANEL)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .font_family(mono())
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(room.grouped()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(MUTED))
+                                    .child(tr!(stage.copy_code)),
+                            ),
+                    )
+                    .child(icon("icons/copy.svg", 16., MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))),
+            )
+        } else {
+            div()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child(tr!(stage.link_session))
+        };
         div()
             .h(px(68.))
             .flex_shrink_0()
@@ -82,34 +111,26 @@ impl Telinha {
             .flex()
             .items_center()
             .gap_4()
-            .child(
-                svg()
-                    .path("logo.svg")
-                    .w(px(72.))
-                    .h(px(22.))
-                    .text_color(rgb(FG)),
-            )
+            .child(crate::home_logo::wordmark(76., self.holiday))
             .child(div().w(px(1.)).h(px(26.)).bg(rgb(LINE)))
             .child(div().flex_1().min_w_0().child(context))
             .child(self.people_menu(cx))
-            .child(
-                button_with_icon(
-                    "invite",
-                    if compact {
-                        tr!(stage.invite)
-                    } else {
-                        tr!(stage.invite_link)
-                    },
-                    "icons/link.svg",
-                    false,
+            .when(show_invite, |header| {
+                header.child(
+                    button_with_icon("invite", tr!(stage.copy_link), "icons/link.svg", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.copy(true, cx))),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.copy(true, cx))),
-            )
+            })
             .child(self.account_bar(cx))
             .into_any_element()
     }
 
     pub(super) fn stage(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let label_bottom = if self.fullscreen && self.controls_visible {
+            self.overlay_bottom(window)
+        } else {
+            24.
+        };
         let camera_count = self.camera_count();
         let camera_focused = self.camera_focus.participant().is_some();
         let camera_gallery = self.cameras_only();
@@ -118,7 +139,7 @@ impl Telinha {
             .min_w_0()
             .min_h_0()
             .relative()
-            .bg(rgb(0x17181A))
+            .bg(rgb(STAGE))
             .flex()
             .items_center()
             .justify_center()
@@ -159,11 +180,7 @@ impl Telinha {
                     div()
                         .absolute()
                         .left(px(24.))
-                        .bottom(px(if self.fullscreen && self.controls_visible {
-                            104.
-                        } else {
-                            24.
-                        }))
+                        .bottom(px(label_bottom))
                         .flex()
                         .items_center()
                         .gap_3()
@@ -235,7 +252,7 @@ impl Telinha {
                         div()
                             .absolute()
                             .left(px(24.))
-                            .bottom(px(if self.controls_visible { 104. } else { 24. }))
+                            .bottom(px(label_bottom))
                             .flex()
                             .items_center()
                             .gap_3()
@@ -287,7 +304,7 @@ impl Telinha {
                         div()
                             .absolute()
                             .left(px(24.))
-                            .bottom(px(if self.controls_visible { 104. } else { 24. }))
+                            .bottom(px(label_bottom))
                             .flex()
                             .items_center()
                             .gap_3()
@@ -466,14 +483,19 @@ impl Telinha {
                             .gap_3()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(13.))
                                     .text_color(rgb(MUTED))
                                     .child(tr!(stage.use_code)),
                             )
                             .child(div().font_family(mono()).text_sm().child(room.grouped()))
                             .child(
-                                quiet_button("copy-code", tr!(stage.copy))
-                                    .on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))),
+                                button_with_icon(
+                                    "copy-code",
+                                    tr!(stage.copy_code),
+                                    "icons/copy.svg",
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))),
                             ),
                     );
             }
@@ -520,14 +542,16 @@ impl Telinha {
         {
             let mut list = div()
                 .id("stream-list")
+                .p_1()
+                .track_scroll(&self.stream_list.scroll)
                 .w(px(if camera_count > 0 { 220. } else { 184. }))
                 .flex_shrink_0()
                 .min_h_0()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .when(!self.streams.is_empty() && !self.fullscreen, |list| {
+                .gap_1()
+                .when(!self.streams.is_empty(), |list| {
                     list.child(
                         div()
                             .px_2()
@@ -537,74 +561,79 @@ impl Telinha {
                             .child(tr!(stage.streams, count = self.streams.len())),
                     )
                 });
-            for stream in self.streams.iter().filter(|_| !self.fullscreen) {
+            for (index, stream) in self.streams.iter().enumerate() {
                 let id = stream.id.clone();
                 let active = !camera_focused
                     && !self.local_preview
-                    && self.backend.media.selected_track.lock().as_ref() == Some(&id);
+                    && self.stream_selection.track() == Some(id.as_str());
                 list = list.child(
-                    div()
-                        .id(SharedString::from(id.clone()))
-                        .flex_shrink_0()
-                        .min_h(px(96.))
-                        .p_3()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(if active { FG } else { LINE }))
-                        .bg(rgb(if active { PANEL } else { BG }))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(PANEL)))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(self.avatar(
-                                    stream.avatar_url.as_deref(),
-                                    &stream.title,
-                                    28.,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .truncate()
-                                        .child(stream.title.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .mt_3()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(div().size(px(5.)).rounded_full().bg(rgb(LIVE)))
-                                .child(if active {
-                                    tr!(stage.watching)
-                                } else {
-                                    tr!(stage.watch)
-                                }),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.select_stream(Some(id.clone()), cx)
-                        })),
+                    self.stream_list.row(index + 1, cx).child(
+                        div()
+                            .id(SharedString::from(id.clone()))
+                            .map(keyboard_control)
+                            .flex_shrink_0()
+                            .min_h(px(96.))
+                            .p_3()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(if active { FG } else { CONTROL_LINE }))
+                            .bg(rgb(if active { PANEL } else { BG }))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(PANEL)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.avatar(
+                                        stream.avatar_url.as_deref(),
+                                        &stream.title,
+                                        28.,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .truncate()
+                                            .child(stream.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .mt_3()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(div().size(px(5.)).rounded_full().bg(rgb(LIVE)))
+                                    .child(if active {
+                                        tr!(stage.watching)
+                                    } else {
+                                        tr!(stage.watch)
+                                    }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select_stream(Some(id.clone()), cx)
+                            })),
+                    ),
                 );
             }
             if camera_count > 0 {
-                list = list
-                    .child(
-                        div()
-                            .px_2()
-                            .py_2()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(tr!(stage.cameras, camera_count = camera_count)),
-                    )
-                    .children(self.camera_tiles(150., cx));
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(tr!(stage.cameras, camera_count = camera_count)),
+                );
+                let first = self.streams.len() + usize::from(!self.streams.is_empty()) + 1;
+                for (index, tile) in self.camera_tiles(150., cx).into_iter().enumerate() {
+                    list = list.child(self.stream_list.row(first + index, cx).child(tile));
+                }
             }
             stage = stage.child(list);
         }
@@ -621,16 +650,27 @@ impl Telinha {
         stage.into_any_element()
     }
 
-    fn volume_slider(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn volume_slider(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let bounds = self.volume_bounds.clone();
-        let width = 96.;
+        let width = if compact { 72. } else { 96. };
         let fill = width * f32::from(self.volume) / 100.;
         div()
             .id("volume-slider")
+            .map(keyboard_control)
             .relative()
             .w(px(width))
             .h(px(32.))
+            .rounded(px(6.))
+            .mx_2()
+            .flex_shrink_0()
             .cursor_pointer()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if let Some(value) = volume_key(this.volume, &event.keystroke.key) {
+                    this.set_volume(value, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 canvas(move |area, _, _| bounds.set(area), |_, _, _, _| {})
                     .absolute()
@@ -644,7 +684,7 @@ impl Telinha {
                     .top(px(14.))
                     .h(px(4.))
                     .rounded_full()
-                    .bg(rgb(LINE)),
+                    .bg(rgb(CONTROL_LINE)),
             )
             .child(
                 div()
@@ -679,7 +719,7 @@ impl Telinha {
             .into_any_element()
     }
 
-    fn live_quality(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn live_quality(&self, compact: bool, align_right: bool, cx: &mut Context<Self>) -> AnyElement {
         let changing = self.quality_menu == QualityMenu::Changing;
         let open = self.quality_menu == QualityMenu::Open;
         let (label, detail) = quality_labels(
@@ -692,9 +732,7 @@ impl Telinha {
             .px_2()
             .h(px(44.))
             .when(open, |button| button.border_color(rgb(FG)).bg(rgb(PANEL)))
-            .when(changing || self.reconnecting, |button| {
-                button.opacity(0.65).cursor_default()
-            })
+            .when(changing || self.reconnecting, disabled_button)
             .hover(|style| style.bg(rgb(PANEL)))
             .child(
                 div()
@@ -703,8 +741,8 @@ impl Telinha {
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .line_height(px(15.))
+                            .text_size(px(13.))
+                            .line_height(px(16.))
                             .child(if changing {
                                 tr!(stage.changing_quality).to_owned()
                             } else {
@@ -713,15 +751,15 @@ impl Telinha {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .line_height(px(14.))
+                            .text_size(px(12.))
+                            .line_height(px(15.))
                             .text_color(rgb(MUTED))
                             .child(detail),
                     ),
             )
             .child(icon("icons/chevron.svg", 13., MUTED))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 if this.reconnecting
                     || this.quality_menu == QualityMenu::Changing
                     || this.publishing.is_none()
@@ -733,6 +771,7 @@ impl Telinha {
                 this.quality_menu = if this.quality_menu == QualityMenu::Open {
                     QualityMenu::Closed
                 } else {
+                    this.focus_popover(window, cx);
                     QualityMenu::Open
                 };
                 cx.notify();
@@ -741,9 +780,11 @@ impl Telinha {
         if open {
             let menu = div()
                 .id("live-quality-menu")
+                .track_focus(&self.popover_focus)
                 .absolute()
                 .bottom(px(52.))
-                .left_0()
+                .when(align_right, |menu| menu.right_0())
+                .when(!align_right, |menu| menu.left_0())
                 .w(px(252.))
                 .p_3()
                 .rounded(px(10.))
@@ -759,143 +800,107 @@ impl Telinha {
         anchor.into_any_element()
     }
 
-    pub(super) fn controls(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let playback = !self.streams.is_empty()
-            || self.local_preview
-            || self.gallery
-            || self.camera_count() > 0
-            || self.camera_focus.participant().is_some()
-            || self.fullscreen;
-        // When watching and sharing at once both groups occupy the same bar.
-        let crowded = playback && self.publishing.is_some();
-        let width = window.viewport_size().width - px(if self.fullscreen { 32. } else { 0. });
-        let compact = width < px(if crowded { 1500. } else { 1180. });
-        let narrow = width < px(if crowded { 1260. } else { 1040. });
-        let tight = crowded && width < px(1100.);
-        let mut row = div()
-            .h(px(72.))
+    fn playback_controls(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        div()
             .flex_shrink_0()
-            .px_5()
             .flex()
             .items_center()
-            .gap_3()
-            .when(compact, |row| row.gap_2())
-            .when(tight, |row| row.gap_1().px_2())
-            .when(self.fullscreen, |row| {
-                row.bg(gpui::rgba(0x2A2C30F2)).rounded(px(12.))
-            });
-        if playback {
-            row = row
-                .child(
-                    button_with_icon(
-                        "view-layout",
-                        if tight {
-                            ""
-                        } else if self.gallery {
-                            tr!(stage.spotlight)
-                        } else {
-                            tr!(stage.gallery)
-                        },
-                        if self.gallery {
-                            "icons/monitor.svg"
-                        } else {
-                            "icons/gallery.svg"
-                        },
-                        false,
-                    )
-                    .px_3()
-                    .when(tight, |button| button.w(px(40.)).px_0().gap_0())
-                    .when(self.gallery, |button| {
-                        button.border_color(rgb(FG)).bg(rgb(PANEL))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.set_gallery(!this.gallery, cx))),
+            .gap_2()
+            .child(
+                button_with_icon(
+                    "view-layout",
+                    if self.gallery {
+                        tr!(stage.spotlight)
+                    } else {
+                        tr!(stage.gallery)
+                    },
+                    if self.gallery {
+                        "icons/monitor.svg"
+                    } else {
+                        "icons/gallery.svg"
+                    },
+                    false,
                 )
-                .child(
-                    button_with_icon(
-                        "mute",
-                        "",
-                        if self.volume == 0 || self.local_preview {
-                            "icons/mute.svg"
-                        } else {
-                            "icons/volume.svg"
-                        },
-                        false,
-                    )
-                    .w(px(36.))
-                    .px_0()
-                    .border_color(gpui::rgba(0))
-                    .bg(gpui::rgba(0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let next = if this.volume == 0 {
-                            this.previous_volume.max(1)
-                        } else {
-                            0
-                        };
-                        this.set_volume(next, cx);
-                    })),
-                )
-                .child(self.volume_slider(cx))
-                .when(!compact, |row| {
-                    row.child(
-                        div()
-                            .w(px(34.))
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("{}%", self.volume)),
-                    )
+                .px_3()
+                .when(self.gallery, |button| {
+                    button.border_color(rgb(FG)).bg(rgb(PANEL))
                 })
-                .child(
-                    button_with_icon(
-                        "fullscreen",
-                        if compact {
-                            ""
-                        } else if self.fullscreen {
-                            tr!(stage.reduce)
-                        } else {
-                            tr!(stage.fullscreen)
-                        },
-                        if self.fullscreen {
-                            "icons/restore.svg"
-                        } else {
-                            "icons/fullscreen.svg"
-                        },
-                        false,
-                    )
-                    .when(compact, |button| button.w(px(40.)).px_0().gap_0())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.fullscreen {
-                            this.exit_fullscreen(window, cx);
-                        } else {
-                            window.toggle_fullscreen();
-                            this.fullscreen = true;
-                        }
-                        this.controls_visible = true;
-                        this.ghost_visible = true;
-                        this.mouse_at = Instant::now();
-                        cx.notify();
-                    })),
-                );
-        }
-        if self.publishing.is_some() {
-            row = row
-                .child(live_badge())
-                .child(self.live_quality(compact, cx));
-        } else if self.streams.is_empty() && !compact {
-            row = row.child(
+                .on_click(cx.listener(|this, _, _, cx| this.set_gallery(!this.gallery, cx))),
+            )
+            .child(
+                button_with_icon(
+                    "fullscreen",
+                    if self.fullscreen {
+                        tr!(stage.reduce)
+                    } else {
+                        tr!(stage.fullscreen)
+                    },
+                    if self.fullscreen {
+                        "icons/restore.svg"
+                    } else {
+                        "icons/fullscreen.svg"
+                    },
+                    false,
+                )
+                .px_3()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.fullscreen {
+                        this.exit_fullscreen(window, cx);
+                    } else {
+                        window.toggle_fullscreen();
+                        this.fullscreen = true;
+                    }
+                    this.controls_visible = true;
+                    this.ghost_visible = true;
+                    this.mouse_at = Instant::now();
+                    cx.notify();
+                })),
+            )
+            .child(
+                button_with_icon(
+                    "mute",
+                    if self.volume == 0 {
+                        tr!(stage.unmute)
+                    } else {
+                        tr!(stage.mute)
+                    },
+                    if self.volume == 0 {
+                        "icons/mute.svg"
+                    } else {
+                        "icons/volume.svg"
+                    },
+                    false,
+                )
+                .px_2()
+                .border_color(rgba(0))
+                .bg(rgba(0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = if this.volume == 0 {
+                        this.previous_volume.max(1)
+                    } else {
+                        0
+                    };
+                    this.set_volume(next, cx);
+                })),
+            )
+            .child(self.volume_slider(compact, cx))
+            .child(
                 div()
-                    .text_sm()
+                    .w(px(40.))
+                    .text_size(px(13.))
                     .text_color(rgb(MUTED))
-                    .child(tr!(stage.ready_to_share)),
-            );
-        }
-        row = row.child(div().flex_1());
+                    .child(format!("{}%", self.volume)),
+            )
+    }
+
+    fn broadcast_controls(&self, cx: &mut Context<Self>) -> Div {
+        let camera_on = self.camera_publishing.is_some() || self.camera_starting;
+        let mut group = div().flex_shrink_0().flex().items_center().gap_2();
         if self.publishing.is_some() {
-            row = row.child(
+            group = group.child(
                 button_with_icon(
                     "local-preview",
-                    if tight {
-                        ""
-                    } else if self.local_preview {
+                    if self.local_preview {
                         tr!(stage.hide_preview)
                     } else {
                         tr!(stage.show_preview)
@@ -903,8 +908,7 @@ impl Telinha {
                     "icons/eye.svg",
                     false,
                 )
-                .when(narrow, |button| button.px_2().text_size(px(11.)))
-                .when(tight, |button| button.w(px(40.)).px_0().gap_0())
+                .px_3()
                 .when(self.local_preview, |button| {
                     button.border_color(rgb(FG)).bg(rgb(PANEL))
                 })
@@ -913,13 +917,10 @@ impl Telinha {
                 ),
             );
         }
-        let camera_on = self.camera_publishing.is_some() || self.camera_starting;
-        row = row.child(
+        group = group.child(
             button_with_colored_icon(
                 "webcam",
-                if narrow {
-                    ""
-                } else if self.camera_starting {
+                if self.camera_starting {
                     tr!(stage.cancel_camera)
                 } else if camera_on {
                     tr!(stage.stop_camera)
@@ -932,9 +933,9 @@ impl Telinha {
                     "icons/camera.svg"
                 },
                 false,
-                if camera_on { LIVE } else { FG },
+                if camera_on { LIVE_TEXT } else { FG },
             )
-            .when(narrow, |button| button.w(px(40.)).px_0().gap_0())
+            .px_3()
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.camera_publishing.is_some() || this.camera_starting {
                     this.stop_camera(cx);
@@ -944,55 +945,136 @@ impl Telinha {
             })),
         );
         if self.publishing.is_some() {
-            row = row
+            group = group
                 .child(
                     button_with_icon(
                         "switch-screen",
-                        if narrow {
-                            ""
-                        } else if compact {
-                            tr!(stage.switch_short)
-                        } else {
-                            tr!(picker.switch)
-                        },
+                        tr!(picker.switch),
                         "icons/refresh.svg",
                         false,
                     )
-                    .when(narrow, |button| button.w(px(40.)).px_0().gap_0())
-                    .when(self.quality_menu == QualityMenu::Changing, |button| {
-                        button.opacity(0.45).cursor_default()
-                    })
+                    .px_3()
+                    .when(self.quality_menu == QualityMenu::Changing, disabled_button)
                     .on_click(cx.listener(|this, _, _, cx| this.choose_source(cx))),
                 )
                 .child(
                     button_with_colored_icon(
                         "stop",
-                        if compact {
-                            tr!(stage.stop_short)
-                        } else {
-                            tr!(stage.stop)
-                        },
+                        tr!(stage.stop),
                         "icons/stop.svg",
                         false,
-                        LIVE,
+                        LIVE_TEXT,
                     )
-                    .border_color(gpui::rgba(0xF0443A70))
+                    .px_3()
+                    .border_color(rgb(LIVE_TEXT))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this.backend.commands.send(Command::StopSharing);
                         cx.notify();
                     })),
                 );
         } else {
-            row = row.child(
+            group = group.child(
                 button_with_icon("share", tr!(stage.share), "icons/share.svg", true)
                     .on_click(cx.listener(|this, _, _, cx| this.choose_source(cx))),
             );
         }
-        row.child(
-            quiet_button("leave", tr!(stage.leave))
-                .on_click(cx.listener(|this, _, window, cx| this.leave(window, cx))),
-        )
-        .into_any_element()
+        group
+            .child(div().mx_1().w(px(1.)).h(px(26.)).bg(rgb(LINE)))
+            .child(
+                quiet_button("leave", tr!(stage.leave))
+                    .px_2()
+                    .child(icon("icons/exit.svg", 16., MUTED))
+                    .on_click(cx.listener(|this, _, window, cx| this.leave(window, cx))),
+            )
+    }
+
+    pub(super) fn overlay_bottom(&self, window: &Window) -> f32 {
+        if self.connection == Connection::Home {
+            return 176.;
+        }
+        let width =
+            f32::from(window.viewport_size().width) - if self.fullscreen { 32. } else { 0. };
+        let bottom = if stack_controls(width, self.has_playback(), self.publishing.is_some()) {
+            140.
+        } else {
+            88.
+        };
+        bottom + if self.fullscreen { 16. } else { 0. }
+    }
+
+    pub(super) fn controls(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let playback = self.has_playback();
+        let sharing = self.publishing.is_some();
+        let width = window.viewport_size().width - px(if self.fullscreen { 32. } else { 0. });
+        let compact = width < px(1100.);
+        // Keep the labels when space gets tight. Playback and publication have
+        // different effects, so they wrap as groups instead of individual icons.
+        let stacked = stack_controls(f32::from(width), playback, sharing);
+        let mut status = div().flex_1().min_w_0().flex().items_center().gap_2();
+        if playback {
+            status = status.child(self.playback_controls(compact, cx));
+        }
+        if sharing {
+            status = status
+                .when(playback, |bar| bar.child(div().flex_1()))
+                .child(live_badge())
+                .child(self.live_quality(compact, stacked && playback, cx));
+        } else if !playback {
+            status = status.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(tr!(stage.ready_to_share)),
+            );
+        }
+        let actions = self.broadcast_controls(cx);
+        let mut bar = div()
+            .flex_shrink_0()
+            .px_4()
+            .flex()
+            .gap_3()
+            .items_center()
+            .when(self.fullscreen, |row| {
+                row.bg(rgba(0x2A2C30F5)).rounded(px(12.))
+            });
+        if stacked {
+            bar = bar
+                .flex_col()
+                .py_3()
+                .child(status.flex_none().w_full().justify_center())
+                .child(actions);
+        } else {
+            bar = bar.h(px(72.)).child(status).child(actions);
+        }
+        bar.into_any_element()
+    }
+
+    fn has_playback(&self) -> bool {
+        !self.streams.is_empty()
+            || self.local_preview
+            || self.gallery
+            || self.camera_count() > 0
+            || self.camera_focus.participant().is_some()
+            || self.fullscreen
+    }
+}
+
+fn volume_key(value: u8, key: &str) -> Option<u8> {
+    match key {
+        "left" | "down" => Some(value.saturating_sub(5)),
+        "right" | "up" => Some((value + 5).min(100)),
+        "home" => Some(0),
+        "end" => Some(100),
+        _ => None,
+    }
+}
+
+fn stack_controls(width: f32, playback: bool, sharing: bool) -> bool {
+    match (playback, sharing) {
+        (true, true) => width < 1730.,
+        (true, false) => width < 1060.,
+        (false, true) => width < 1160.,
+        (false, false) => false,
     }
 }
 
@@ -1034,9 +1116,35 @@ pub(super) fn empty_state(
 
 #[cfg(test)]
 mod tests {
-    use super::quality_labels;
+    use super::{quality_labels, stack_controls, volume_key};
     use crate::adaptive::Status;
     use telinha_shared::Quality;
+
+    #[test]
+    fn playback_keys_cover_the_full_volume_range() {
+        for key in ["left", "down"] {
+            assert_eq!(volume_key(50, key), Some(45));
+            assert_eq!(volume_key(2, key), Some(0));
+        }
+        for key in ["up", "right"] {
+            assert_eq!(volume_key(50, key), Some(55));
+            assert_eq!(volume_key(99, key), Some(100));
+        }
+        assert_eq!(volume_key(70, "home"), Some(0));
+        assert_eq!(volume_key(30, "end"), Some(100));
+        assert_eq!(volume_key(30, "tab"), None);
+    }
+
+    #[test]
+    fn controls_keep_action_labels_at_the_minimum_and_default_sizes() {
+        assert!(!stack_controls(900., false, false));
+        assert!(stack_controls(900., false, true));
+        assert!(stack_controls(900., true, false));
+        assert!(stack_controls(900., true, true));
+        assert!(!stack_controls(1120., true, false));
+        assert!(stack_controls(1120., true, true));
+        assert!(!stack_controls(1920., true, true));
+    }
 
     #[test]
     fn live_control_distinguishes_the_selected_limit_from_measured_quality() {

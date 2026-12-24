@@ -7,7 +7,8 @@ pub(super) struct FeedbackDialog {
     draft: Draft,
     sender: tokio::sync::mpsc::UnboundedSender<Submission>,
     input: CommentInput,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
+    comment_focus: FocusHandle,
     return_focus: FocusHandle,
     focus_requested: bool,
     lines: Vec<PositionedLine>,
@@ -36,6 +37,7 @@ impl FeedbackDialog {
             sender,
             input: CommentInput::default(),
             focus: cx.focus_handle(),
+            comment_focus: cx.focus_handle().tab_stop(true),
             return_focus,
             focus_requested: true,
             lines: vec![],
@@ -52,6 +54,7 @@ impl FeedbackDialog {
     }
     pub(super) fn completed(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         self.draft.completed(result);
+        self.focus_requested = self.draft.status == Status::Sent;
         cx.notify();
     }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -132,12 +135,23 @@ impl FeedbackDialog {
         }
         cx.stop_propagation();
         // Let the platform cancel or commit an active composition first.
-        if self.input.marked.is_some() {
+        if self.comment_focus.is_focused(window) && self.input.marked.is_some() {
+            return;
+        }
+        if move_tab(key, window, cx, Some(&self.focus)) {
             return;
         }
         if key.key == "escape" {
             self.close(window, cx);
             window.prevent_default();
+            return;
+        }
+        if command && key.key == "enter" {
+            self.submit(cx);
+            window.prevent_default();
+            return;
+        }
+        if !self.comment_focus.is_focused(window) {
             return;
         }
         let mut handled = true;
@@ -168,7 +182,6 @@ impl FeedbackDialog {
                     let end = self.input.text.len();
                     self.input.move_to(end, key.modifiers.shift);
                 }
-                "enter" => self.submit(cx),
                 _ => handled = false,
             }
         } else {
@@ -242,7 +255,8 @@ impl FeedbackDialog {
             stars = stars.child(
                 div()
                     .id((prefix, usize::from(rating)))
-                    .size(px(34.))
+                    .when(self.draft.editable(), keyboard_control)
+                    .size(px(36.))
                     .rounded(px(6.))
                     .flex()
                     .items_center()
@@ -278,7 +292,8 @@ impl FeedbackDialog {
             );
         }
         div()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
@@ -286,7 +301,7 @@ impl FeedbackDialog {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_1()
                     .child(
                         div()
                             .text_sm()
@@ -298,48 +313,56 @@ impl FeedbackDialog {
                             }),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id((prefix, 0usize))
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .child(if value.is_none() {
-                                tr!(feedback.unrated)
-                            } else {
-                                tr!(feedback.clear)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.draft.editable() {
-                                    if audio {
-                                        this.draft.audio_rating = None;
-                                    } else {
-                                        this.draft.video_rating = None;
+                    .when(value.is_some() && self.draft.editable(), |row| {
+                        row.child(
+                            div()
+                                .id((prefix, 0usize))
+                                .map(keyboard_control)
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .px_1()
+                                .rounded(px(4.))
+                                .text_size(px(13.))
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgb(FG)))
+                                .child(tr!(feedback.clear))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.draft.editable() {
+                                        if audio {
+                                            this.draft.audio_rating = None;
+                                        } else {
+                                            this.draft.video_rating = None;
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+                                })),
+                        )
+                    })
+                    .h(px(28.)),
             )
-            .child(
-                div().flex().items_center().gap_3().child(stars).child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(value.map_or_else(
-                            || tr!(feedback.optional).into(),
-                            |value| format!("{value}/5"),
-                        )),
-                ),
-            )
+            .child(div().flex().items_center().gap_2().child(stars).when_some(
+                value,
+                |row, value| {
+                    row.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(MUTED))
+                            .child(format!("{value}/5")),
+                    )
+                },
+            ))
             .into_any_element()
     }
-    fn comment_field(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn comment_field(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity();
         div()
             .id("feedback-comment")
+            .track_focus(&self.comment_focus)
+            .focus(focus_style)
             .w_full()
-            .h(px(132.))
+            .h(px(if compact { 92. } else { 132. }))
             .flex_shrink_0()
             .px_3()
             .py_3()
@@ -348,7 +371,7 @@ impl FeedbackDialog {
             .border_color(rgb(if self.input_error.is_some() {
                 WARN
             } else {
-                LINE
+                CONTROL_LINE
             }))
             .bg(rgb(SUNK))
             .overflow_hidden()
@@ -360,7 +383,7 @@ impl FeedbackDialog {
                     this.input.move_to(at, event.modifiers.shift);
                     this.selecting = true;
                     this.ensure_caret = true;
-                    window.focus(&this.focus);
+                    window.focus(&this.comment_focus);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -400,7 +423,7 @@ impl FeedbackDialog {
                                 this.input.selection.clone(),
                                 this.input.cursor(),
                                 this.input.marked.clone(),
-                                this.focus.clone(),
+                                this.comment_focus.clone(),
                                 this.scroll,
                                 this.ensure_caret,
                             )
@@ -563,6 +586,7 @@ impl Render for FeedbackDialog {
         }
         let sent = self.draft.status == Status::Sent;
         let sending = self.draft.status == Status::Sending;
+        let compact = window.viewport_size().height < px(740.);
         let mut form = div()
             .id("feedback-dialog")
             .w(px(560.))
@@ -578,6 +602,7 @@ impl Render for FeedbackDialog {
             .flex()
             .flex_col()
             .gap_4()
+            .when(compact, |form| form.gap_2().p_4())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -645,8 +670,14 @@ impl Render for FeedbackDialog {
                     .text_color(rgb(MUTED))
                     .child(tr!(feedback.privacy)),
             )
-            .child(self.rating(true, cx))
-            .child(self.rating(false, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_5()
+                    .child(self.rating(true, cx))
+                    .child(self.rating(false, cx)),
+            )
             .child(
                 div()
                     .flex_shrink_0()
@@ -666,7 +697,7 @@ impl Render for FeedbackDialog {
                             .child(format!("{}/2.000", self.input.text.chars().count())),
                     ),
             )
-            .child(self.comment_field(cx));
+            .child(self.comment_field(compact, cx));
         if let Some(error) = self.input_error {
             form = form.child(
                 div()
@@ -696,6 +727,12 @@ impl Render for FeedbackDialog {
                     tr!(feedback.sending_hint)
                 } else if !self.draft.editable() {
                     tr!(feedback.retry_hint)
+                } else if can_send {
+                    if cfg!(target_os = "macos") {
+                        tr!(feedback.send_shortcut_mac)
+                    } else {
+                        tr!(feedback.send_shortcut)
+                    }
                 } else {
                     tr!(feedback.missing_answer)
                 }),
@@ -718,8 +755,10 @@ impl Render for FeedbackDialog {
                         },
                         true,
                     )
-                    .when(!can_send, |button| button.opacity(0.45))
-                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                    .when(!can_send, disabled_button)
+                    .when(can_send, |button| {
+                        button.on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+                    }),
                 )
                 .child(
                     quiet_button("feedback-skip", tr!(feedback.later))
@@ -811,12 +850,16 @@ impl EntityInputHandler for FeedbackDialog {
     }
 }
 impl Telinha {
-    pub(super) fn sharing_feedback_card(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn sharing_feedback_card(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
             .id("sharing-feedback-card")
             .absolute()
             .right(px(20.))
-            .bottom(px(88.))
+            .bottom(px(self.overlay_bottom(window)))
             .w(px(312.))
             .p_4()
             .rounded(px(12.))

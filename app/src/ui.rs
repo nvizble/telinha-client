@@ -6,13 +6,15 @@ use crate::{
 };
 use gpui::{div, img, prelude::*, px, rgb, svg, *};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
-use telinha_shared::{CODE_ALPHABET, CallStatus, CallUnavailable, DiscordCall, Quality, RoomCode};
+use telinha_shared::{
+    CODE_ALPHABET, CODE_LENGTH, CallStatus, CallUnavailable, DiscordCall, Quality, RoomCode,
+};
 
 mod audio_selection;
 mod cameras;
@@ -27,12 +29,18 @@ mod session_view;
 const BG: u32 = 0x2A2C30;
 const PANEL: u32 = 0x34373C;
 const SUNK: u32 = 0x1D1F22;
+const STAGE: u32 = 0x17181A;
 const LINE: u32 = 0x4A4D54;
-const FG: u32 = 0xF2F2F0;
-const MUTED: u32 = 0xA9ACB1;
+pub(crate) const FG: u32 = 0xF2F2F0;
+const MUTED: u32 = 0xB9BDC4;
+const CONTROL_LINE: u32 = 0x80858D;
+const FOCUS: u32 = 0xA8CAFF;
 const WARN: u32 = 0xE8B339;
 const LIVE: u32 = 0xF0443A;
-const DISCORD: u32 = 0x5865F2;
+const LIVE_TEXT: u32 = 0xFF938B;
+const DISCORD: u32 = 0x4B57D6;
+const DISCORD_HOVER: u32 = 0x525EE4;
+const DISCORD_PRESSED: u32 = 0x404BB9;
 
 fn audio_application_key(
     application: &crate::audio::Application,
@@ -58,16 +66,54 @@ enum QualityMenu {
     Changing,
 }
 
+// GPUI changes focus without scrolling an overflowing Div. Track each row
+// as a group so the whole row stays visible, including nested controls.
+#[derive(Default)]
+struct FocusList {
+    scroll: ScrollHandle,
+    rows: RefCell<Vec<FocusHandle>>,
+}
+
+impl FocusList {
+    fn row(&self, index: usize, cx: &App) -> Div {
+        let mut rows = self.rows.borrow_mut();
+        if rows.len() <= index {
+            rows.resize_with(index + 1, || cx.focus_handle());
+        }
+        div()
+            .track_focus(&rows[index])
+            .min_w_0()
+            .flex_shrink_0()
+            .py(px(2.))
+    }
+
+    fn reveal(&self, window: &Window, cx: &App) {
+        let rows = self.rows.borrow();
+        if let Some(index) = rows.iter().position(|row| row.contains_focused(window, cx)) {
+            self.scroll.scroll_to_item(index);
+        }
+    }
+}
+
 pub struct Telinha {
     backend: Backend,
     app_icon: crate::app_icon::State,
     update_state: crate::updates::State,
     update_installing: bool,
-    farewell: crate::preferences::FarewellNotice,
     generation: u64,
     connection: Connection,
+    holiday: bool,
     focus: FocusHandle,
+    entry_focus: FocusHandle,
+    picker_focus: FocusHandle,
+    popover_focus: FocusHandle,
+    popover_trigger: Option<WeakFocusHandle>,
+    call_list: FocusList,
+    stream_list: FocusList,
+    device_list: FocusList,
+    settings_list: FocusList,
     input: String,
+    code_error: Option<String>,
     cursor: usize,
     select_all: bool,
     guest_name: Option<String>,
@@ -83,6 +129,7 @@ pub struct Telinha {
     participants: Vec<crate::participants::Person>,
     room_connections: usize,
     participants_open: bool,
+    participants_scroll: ScrollHandle,
     streams: Vec<RemoteStream>,
     stream_selection: crate::stream_selection::Selection,
     screen_alerts: crate::stream_selection::ScreenAlerts,
@@ -110,7 +157,6 @@ pub struct Telinha {
     source_tab_screen: bool,
     source_page: usize,
     loading_sources: bool,
-    refreshing_sources: bool,
     source_request: u64,
     source_previews: HashMap<usize, Arc<RenderImage>>,
     source_preview_done: HashSet<usize>,
@@ -124,6 +170,7 @@ pub struct Telinha {
     audio_apps_open: bool,
     audio_app_page: usize,
     audio_search: String,
+    audio_select_all: bool,
     audio_selection_warning: Option<&'static str>,
     publishing: Option<String>,
     starting: bool,
@@ -134,6 +181,7 @@ pub struct Telinha {
     dragging_volume: bool,
     fullscreen: bool,
     controls_visible: bool,
+    navigating_with_keyboard: bool,
     ghost_visible: bool,
     mouse_at: Instant,
     link_input: async_channel::Receiver<String>,
@@ -157,6 +205,7 @@ impl Telinha {
         backend: Backend,
         link_input: async_channel::Receiver<String>,
         initial: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut app = Self {
@@ -164,11 +213,20 @@ impl Telinha {
             app_icon: crate::app_icon::State::default(),
             update_state: crate::updates::State::Idle,
             update_installing: false,
-            farewell: crate::preferences::FarewellNotice::load(crate::preferences::directory()),
             generation: 0,
             connection: Connection::Home,
+            holiday: crate::home_logo::holiday_today(),
             focus: cx.focus_handle(),
+            entry_focus: cx.focus_handle().tab_stop(true),
+            picker_focus: cx.focus_handle(),
+            popover_focus: cx.focus_handle(),
+            popover_trigger: None,
+            call_list: FocusList::default(),
+            stream_list: FocusList::default(),
+            device_list: FocusList::default(),
+            settings_list: FocusList::default(),
             input: String::new(),
+            code_error: None,
             cursor: 0,
             select_all: false,
             guest_name: crate::guest::load_name(),
@@ -184,6 +242,7 @@ impl Telinha {
             participants: vec![],
             room_connections: 0,
             participants_open: false,
+            participants_scroll: ScrollHandle::new(),
             streams: vec![],
             stream_selection: crate::stream_selection::Selection::default(),
             screen_alerts: Default::default(),
@@ -211,7 +270,6 @@ impl Telinha {
             source_tab_screen: false,
             source_page: 0,
             loading_sources: false,
-            refreshing_sources: false,
             source_request: 0,
             source_previews: HashMap::new(),
             source_preview_done: HashSet::new(),
@@ -229,6 +287,7 @@ impl Telinha {
             audio_apps_open: false,
             audio_app_page: 0,
             audio_search: String::new(),
+            audio_select_all: false,
             audio_selection_warning: None,
             publishing: None,
             starting: false,
@@ -239,6 +298,7 @@ impl Telinha {
             dragging_volume: false,
             fullscreen: false,
             controls_visible: true,
+            navigating_with_keyboard: false,
             ghost_visible: true,
             mouse_at: Instant::now(),
             link_input,
@@ -256,7 +316,54 @@ impl Telinha {
             next_call_check: Instant::now(),
             auto_join: crate::discovery::AutoJoin::default(),
         };
+        // A button can be removed by navigation, a completed request or a
+        // remote stream ending. Keep the next keystroke in this window.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.guest_prompt.is_some() {
+                window.focus(&this.entry_focus);
+            } else if this.feedback_open
+                && let Some(dialog) = &this.feedback_dialog
+            {
+                window.focus(&dialog.read(cx).focus);
+            } else if this.audio_apps_open {
+                window.focus(&this.entry_focus);
+            } else if this.account_menu_open || this.quality_menu == QualityMenu::Open {
+                window.focus(&this.popover_focus);
+            } else if let Some(trigger) = this
+                .popover_trigger
+                .take()
+                .and_then(|handle| handle.upgrade())
+            {
+                window.focus(&trigger);
+            } else if this.picker || this.camera_picker {
+                window.focus(&this.picker_focus);
+            } else {
+                window.focus(&this.focus);
+            }
+        })
+        .detach();
         app.restore_account(cx);
+        // Refresh even if the window is idle across midnight or wakes from sleep.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        let holiday = crate::home_logo::holiday_today();
+                        if this.holiday != holiday {
+                            this.holiday = holiday;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         // A single latest-frame slot gives bounded memory. No frames queue up
         // behind GPUI; the rendering cadence does not block Tokio or capture.
         cx.spawn(async move |this, cx| {
@@ -500,24 +607,24 @@ impl Telinha {
                         Ok(sources) => {
                             let previous = self
                                 .selected_source
-                                .and_then(|index| self.sources.get(index))
-                                .map(|source| (source.id, source.kind));
+                                .and_then(|index| self.sources.get(index));
+                            self.selected_source = picker::review_source(
+                                previous,
+                                &sources,
+                                crate::capture::uses_system_picker(),
+                            );
+                            if previous.is_some() && self.selected_source.is_none() {
+                                self.error = Some(tr!(picker.source_lost).into());
+                            }
                             self.sources = sources;
-                            self.selected_source = previous
-                                .and_then(|(id, kind)| {
-                                    self.sources
-                                        .iter()
-                                        .position(|source| source.id == id && source.kind == kind)
-                                })
-                                .or_else(|| {
-                                    (!self.refreshing_sources && !self.sources.is_empty())
-                                        .then_some(0)
-                                });
                             self.audio_sources = audio_sources;
-                            if let Some(source) =
-                                self.selected_source.and_then(|i| self.sources.get(i))
-                            {
-                                self.source_tab_screen = source.kind == livekit::webrtc::desktop_capturer::DesktopCaptureSourceType::Screen;
+                            if !self.sources.iter().any(|source| {
+                                source.kind == picker::source_kind(self.source_tab_screen)
+                            }) {
+                                self.source_tab_screen = self
+                                    .sources
+                                    .iter()
+                                    .any(|source| source.kind == picker::source_kind(true));
                             }
                             self.update_audio_for_source();
                         }
@@ -533,7 +640,9 @@ impl Telinha {
                         .refresh(self.audio_sources.iter().map(audio_application_key))
                     {
                         self.audio_selection_warning = Some(tr!(picker.app_exited));
-                        self.audio_apps_open = true;
+                    }
+                    if self.selected_source.is_none() {
+                        self.audio_apps_open = false;
                     }
                 }
                 Event::SourcePreview {
@@ -792,6 +901,7 @@ impl Telinha {
         }
         if self.fullscreen
             && self.controls_visible
+            && !self.navigating_with_keyboard
             && self.quality_menu == QualityMenu::Closed
             && !self.dragging_volume
             && self.mouse_at.elapsed() >= Duration::from_secs(2)
@@ -822,19 +932,19 @@ impl Telinha {
             return;
         }
         match RoomCode::from_input(input) {
-            Ok(code) => self.connect(code, cx),
+            Ok(code) => self.connect(Some(code), cx),
             Err(e) => {
                 self.error = Some(crate::locale::code_error(e));
                 cx.notify();
             }
         }
     }
-    fn connect(&mut self, code: RoomCode, cx: &mut Context<Self>) {
+    fn connect(&mut self, invitation: Option<RoomCode>, cx: &mut Context<Self>) {
         if self.auth_busy || self.connection == Connection::Connecting {
             return;
         }
         self.auto_join.manual();
-        self.connect_room(code, cx);
+        self.connect_room(invitation, cx);
     }
 
     fn connect_call(&mut self, call: DiscordCall, cx: &mut Context<Self>) {
@@ -844,7 +954,7 @@ impl Telinha {
         match call.room.parse::<RoomCode>() {
             Ok(code) => {
                 self.auto_join.enter(call);
-                self.connect_room(code, cx);
+                self.connect_room(Some(code), cx);
             }
             Err(_) => {
                 self.call_error = Some(tr!(app.invalid_call).into());
@@ -853,15 +963,15 @@ impl Telinha {
         }
     }
 
-    fn connect_room(&mut self, code: RoomCode, cx: &mut Context<Self>) {
+    fn connect_room(&mut self, invitation: Option<RoomCode>, cx: &mut Context<Self>) {
         if self.auth_busy || self.connection == Connection::Connecting {
             return;
         }
         if self.account.is_none() {
-            self.ask_guest_name(code, cx);
+            self.ask_guest_name(invitation, cx);
             return;
         }
-        self.start_room(code, None, cx);
+        self.start_room(invitation.unwrap_or_else(RoomCode::generate), None, cx);
     }
 
     fn start_room(&mut self, code: RoomCode, guest_name: Option<String>, cx: &mut Context<Self>) {
@@ -881,6 +991,9 @@ impl Telinha {
         self.reset_cameras(cx);
         self.select_stream(None, cx);
         self.input = code.as_str().to_owned();
+        self.cursor = self.input.len();
+        self.select_all = false;
+        self.code_error = None;
         self.room = Some(code.clone());
         let label = self
             .auto_join
@@ -905,8 +1018,14 @@ impl Telinha {
         cx.notify();
     }
     fn join(&mut self, cx: &mut Context<Self>) {
-        let input = self.input.clone();
-        self.open_link(&input, cx);
+        match RoomCode::from_input(&self.input) {
+            Ok(code) if self.code_error.is_none() => self.connect(Some(code), cx),
+            Err(error) => {
+                self.code_error = Some(crate::locale::code_error(error));
+                cx.notify();
+            }
+            _ => {}
+        }
     }
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_session(cx);
@@ -1058,7 +1177,6 @@ impl Telinha {
         self.clear_source_previews(cx);
         self.picker = false;
         self.loading_sources = false;
-        self.refreshing_sources = false;
         self.sources.clear();
         self.selected_source = None;
         self.source_tab_screen = false;
@@ -1106,19 +1224,18 @@ impl Telinha {
     }
 
     fn choose_source(&mut self, cx: &mut Context<Self>) {
-        if self.starting || self.quality_menu == QualityMenu::Changing {
+        if self.starting || self.loading_sources || self.quality_menu == QualityMenu::Changing {
             return;
         }
         self.close_quality_menu();
         if self.picker {
             self.clear_source_previews(cx);
-            self.refreshing_sources = true;
         } else {
             self.close_source_picker(cx);
             self.picker_quality = self.quality.for_room(self.room_connections);
-        }
-        if self.publishing.is_some() {
-            self.audio_selection = self.sharing_audio;
+            if self.publishing.is_some() {
+                self.audio_selection = self.sharing_audio;
+            }
         }
         self.camera_picker = false;
         self.picker = true;
@@ -1163,12 +1280,11 @@ impl Telinha {
                 .is_some_and(|s| !s.supports_audio())
             && self.audio_selection.select_display()
         {
-            self.audio_apps_open = true;
             self.audio_selection_warning = Some(tr!(picker.display_audio));
         }
     }
     fn share(&mut self, cx: &mut Context<Self>) {
-        if self.starting || self.loading_sources || !self.audio_selection_ready() {
+        if !self.can_share() {
             return;
         }
         if let Some(source) = self
@@ -1245,21 +1361,34 @@ impl Telinha {
         }
     }
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            match RoomCode::from_input(&text) {
-                Ok(code) => {
-                    self.input = code.as_str().to_owned();
-                    self.cursor = 11;
-                    self.error = None;
-                }
-                Err(error) => {
-                    self.error = Some(crate::locale::code_error(error));
-                }
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        match text.as_deref().map(RoomCode::from_input) {
+            Some(Ok(code)) => {
+                self.input = code.as_str().to_owned();
+                self.cursor = self.input.len();
+                self.code_error = None;
+                self.select_all = false;
+                self.error = None;
             }
-            self.select_all = false;
-            cx.notify();
+            other => {
+                self.select_all = true;
+                self.code_error = Some(match other {
+                    Some(Err(error)) => crate::locale::code_error(error),
+                    _ => tr!(home.empty_paste).into(),
+                });
+            }
         }
+        cx.notify();
     }
+    fn focus_popover(&mut self, window: &mut Window, cx: &App) {
+        self.popover_trigger = window.focused(cx).map(|handle| handle.downgrade());
+        window.focus(if self.audio_apps_open {
+            &self.entry_focus
+        } else {
+            &self.popover_focus
+        });
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.fullscreen {
             self.mouse_at = Instant::now();
@@ -1267,29 +1396,28 @@ impl Telinha {
             self.ghost_visible = true;
             cx.notify();
         }
-        if self.picker && self.audio_apps_open {
-            let key = &event.keystroke;
-            if key.key == "escape" {
-                self.audio_apps_open = false;
-            } else if key.modifiers.control || key.modifiers.platform {
-                match key.key.as_str() {
-                    "a" => self.audio_search.clear(),
-                    "v" => {
-                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                            self.audio_search =
-                                text.chars().filter(|c| !c.is_control()).take(80).collect();
-                        }
-                    }
-                    _ => {}
+        if self.feedback_open && self.feedback_dialog.is_some() && self.guest_prompt.is_none() {
+            return;
+        }
+        let key = &event.keystroke;
+        let in_menu = self.guest_prompt.is_none()
+            && (self.audio_apps_open
+                || self.account_menu_open
+                || self.quality_menu == QualityMenu::Open);
+        if move_tab(key, window, cx, in_menu.then_some(&self.popover_focus)) {
+            self.navigating_with_keyboard = true;
+            self.participants_open = false;
+            if !in_menu {
+                if self.connection == Connection::Home {
+                    self.call_list.reveal(window, cx);
+                } else if self.camera_picker {
+                    self.device_list.reveal(window, cx);
+                } else if self.picker {
+                    self.settings_list.reveal(window, cx);
+                } else {
+                    self.stream_list.reveal(window, cx);
                 }
-            } else if matches!(key.key.as_str(), "backspace" | "delete") {
-                self.audio_search.pop();
-            } else if let Some(text) = &key.key_char {
-                self.audio_search
-                    .extend(text.chars().filter(|c| !c.is_control()));
-                self.audio_search = self.audio_search.chars().take(80).collect();
             }
-            self.audio_app_page = 0;
             cx.notify();
             return;
         }
@@ -1297,10 +1425,18 @@ impl Telinha {
             self.guest_key(event, window, cx);
             return;
         }
-        if self.feedback_open && self.feedback_dialog.is_some() {
+        if self.picker && self.audio_apps_open {
+            if key.key == "escape" {
+                self.audio_apps_open = false;
+                cx.notify();
+            } else if self.entry_focus.is_focused(window) {
+                self.audio_search_key(key, cx);
+            }
             return;
         }
-        let key = &event.keystroke;
+        if self.participants_open && self.scroll_people(key, cx) {
+            return;
+        }
         if key.key == "escape" {
             if self.quality_menu == QualityMenu::Open {
                 self.close_quality_menu();
@@ -1308,47 +1444,74 @@ impl Telinha {
                 self.participants_open = false;
             } else if self.account_menu_open {
                 self.account_menu_open = false;
-            } else if self.fullscreen {
-                self.exit_fullscreen(window, cx);
             } else if self.camera_picker {
                 self.stop_camera(cx);
-            } else if self.picker && !self.starting {
-                self.close_source_picker(cx);
+            } else if self.picker
+                && !self.starting
+                && self.selected_source.is_some()
+                && !crate::capture::uses_system_picker()
+            {
+                self.back_to_sources(cx);
+            } else if self.picker {
+                self.cancel_picker(cx);
+            } else if self.fullscreen {
+                self.exit_fullscreen(window, cx);
             } else if self.connection == Connection::Connecting {
                 self.leave(window, cx);
-            } else if self.farewell_visible() {
-                self.farewell.dismiss();
             }
             cx.notify();
             return;
         }
-        if self.connection != Connection::Home {
+        if self.connection != Connection::Home || in_menu {
             return;
         }
         if key.modifiers.control || key.modifiers.platform {
             match key.key.as_str() {
-                "v" => self.paste(cx),
+                "v" => {
+                    window.focus(&self.entry_focus);
+                    self.paste(cx);
+                }
                 "a" => {
+                    window.focus(&self.entry_focus);
                     self.select_all = true;
                     cx.notify();
                 }
-                "n" => self.connect(RoomCode::generate(), cx),
+                "n" => self.connect(None, cx),
                 _ => {}
             }
             return;
         }
+        // Focused GPUI controls already activate on Enter/Space key-up.
+        // Don't submit a second action or edit the code behind a menu.
+        if !self.entry_focus.is_focused(window) {
+            if !self.focus.is_focused(window)
+                || !key
+                    .key_char
+                    .as_deref()
+                    .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric())
+            {
+                return;
+            }
+            window.focus(&self.entry_focus);
+        }
         match key.key.as_str() {
-            "enter" => self.join(cx),
+            "enter" if !self.auth_busy => self.join(cx),
             "left" => {
                 self.cursor = self.cursor.saturating_sub(1);
                 self.select_all = false;
             }
             "right" => {
-                self.cursor = (self.cursor + 1).min(self.input.len()).min(11);
+                self.cursor = (self.cursor + 1).min(self.input.len());
                 self.select_all = false;
             }
-            "home" => self.cursor = 0,
-            "end" => self.cursor = self.input.len().min(11),
+            "home" | "end" => {
+                self.cursor = if key.key == "home" {
+                    0
+                } else {
+                    self.input.len()
+                };
+                self.select_all = false;
+            }
             "backspace" | "delete" => {
                 if self.select_all {
                     self.input.clear();
@@ -1362,7 +1525,7 @@ impl Telinha {
                 } else if key.key == "delete" && self.cursor < self.input.len() {
                     self.input.remove(self.cursor);
                 }
-                self.error = None;
+                self.code_error = None;
             }
             _ => {
                 if let Some(character) = key
@@ -1379,11 +1542,11 @@ impl Telinha {
                     if self.cursor < self.input.len() {
                         self.input
                             .replace_range(self.cursor..self.cursor + 1, &character);
-                    } else if self.input.len() < 12 {
+                    } else if self.input.len() < CODE_LENGTH {
                         self.input.push_str(&character);
                     }
-                    self.cursor = (self.cursor + 1).min(12);
-                    self.error = None;
+                    self.cursor = (self.cursor + 1).min(CODE_LENGTH);
+                    self.code_error = None;
                 }
             }
         }
@@ -1475,6 +1638,7 @@ impl Telinha {
             row = row.child(
                 div()
                     .id("account-menu-trigger")
+                    .map(keyboard_control)
                     .h(px(36.))
                     .pl(px(4.))
                     .pr_3()
@@ -1486,10 +1650,14 @@ impl Telinha {
                     .when(self.account_menu_open, |trigger| trigger.bg(rgb(PANEL)))
                     .hover(|style| style.bg(rgb(PANEL)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.participants_open = false;
                         this.close_quality_menu();
+                        this.audio_apps_open = false;
                         this.account_menu_open = !this.account_menu_open;
+                        if this.account_menu_open {
+                            this.focus_popover(window, cx);
+                        }
                         cx.notify();
                     }))
                     .child(self.avatar(Some(&user.avatar_url), &user.display_name, 28.))
@@ -1506,6 +1674,7 @@ impl Telinha {
                 let can_logout = self.connection == Connection::Home && !self.auth_busy;
                 let menu = div()
                     .id("account-menu")
+                    .track_focus(&self.popover_focus)
                     .absolute()
                     .top(px(42.))
                     .right_0()
@@ -1533,6 +1702,7 @@ impl Telinha {
                     .child(
                         div()
                             .id("discord-logout")
+                            .when(can_logout, keyboard_control)
                             .w_full()
                             .px_3()
                             .py_2()
@@ -1567,6 +1737,16 @@ impl Telinha {
                                 .text_xs()
                                 .text_color(rgb(MUTED))
                                 .child(tr!(account.leave_first)),
+                        )
+                    })
+                    .when(!can_logout, |menu| {
+                        menu.child(
+                            quiet_button("close-account", tr!(common.close))
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.account_menu_open = false;
+                                    cx.notify();
+                                })),
                         )
                     });
                 row = row.child(deferred(menu).with_priority(1));
@@ -1614,78 +1794,6 @@ impl Telinha {
         }
     }
 
-    fn farewell_visible(&self) -> bool {
-        self.farewell.pending
-            && self.connection != Connection::Connecting
-            && !self.fullscreen
-            && !self.picker
-            && !self.camera_picker
-            && !self.account_menu_open
-            && !self.participants_open
-            && !self.feedback_open
-            && self.guest_prompt.is_none()
-    }
-
-    fn farewell_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("farewell-notice")
-            .absolute()
-            .top(px(72.))
-            .when(self.connection == Connection::Home, |card| card.right_4())
-            .when(self.connection == Connection::Connected, |card| {
-                card.left_4()
-            })
-            .w(px(340.))
-            .p_4()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(SUNK))
-            .shadow_lg()
-            .occlude()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr!(farewell.title)),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .line_height(px(20.))
-                    .text_color(rgb(MUTED))
-                    .child(tr!(farewell.body)),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .line_height(px(20.))
-                    .child(tr!(farewell.thanks)),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .line_height(px(20.))
-                    .child(tr!(farewell.contact)),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    button("dismiss-farewell", tr!(farewell.dismiss), true)
-                        .h(px(32.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.farewell.dismiss();
-                            cx.notify();
-                        })),
-                ),
-            )
-            .into_any_element()
-    }
-
     fn update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let text = match &self.update_state {
             crate::updates::State::Idle => return None,
@@ -1718,7 +1826,7 @@ impl Telinha {
                     "icons/refresh.svg",
                     true,
                 )
-                .when(!enabled, |button| button.opacity(0.45).cursor_default())
+                .when(!enabled, disabled_button)
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.connection != Connection::Home || this.update_installing {
                         return;
@@ -1738,60 +1846,6 @@ impl Telinha {
             );
         }
         Some(row.into_any_element())
-    }
-
-    fn code_boxes(&self, editable: bool, cx: &mut Context<Self>) -> AnyElement {
-        let input = if editable {
-            self.input.as_str()
-        } else {
-            self.room.as_ref().map_or("", RoomCode::as_str)
-        };
-        let mut row = div().flex().gap(px(12.));
-        for group in 0..3 {
-            let mut cells = div().flex().gap(px(4.));
-            for n in group * 4..group * 4 + 4 {
-                let value = input.as_bytes().get(n).copied();
-                let invalid = value.is_some_and(|c| !CODE_ALPHABET.contains(&c));
-                let active = editable && (self.cursor.min(11) == n || self.select_all);
-                let cell = div()
-                    .id(("code", n))
-                    .w(px(if editable { 28. } else { 26. }))
-                    .h(px(if editable { 40. } else { 36. }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(SUNK))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(if invalid {
-                        WARN
-                    } else if active {
-                        FG
-                    } else {
-                        LINE
-                    }))
-                    .text_size(px(if editable { 18. } else { 17. }))
-                    .font_family(if cfg!(target_os = "windows") {
-                        "Consolas"
-                    } else {
-                        "Menlo"
-                    })
-                    .child(value.map(|c| (c as char).to_string()).unwrap_or_default());
-                cells = cells.child(if editable {
-                    cell.cursor_text()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.cursor = n.min(this.input.len());
-                            this.select_all = false;
-                            this.focus.focus(window);
-                            cx.notify();
-                        }))
-                } else {
-                    cell
-                });
-            }
-            row = row.child(cells);
-        }
-        row.into_any_element()
     }
 }
 
@@ -1849,6 +1903,7 @@ impl Render for Telinha {
                         this.account_menu_open = false;
                         this.participants_open = false;
                         this.audio_apps_open = false;
+                        this.popover_trigger = None;
                         cx.notify();
                     }
                 }),
@@ -1864,6 +1919,7 @@ impl Render for Telinha {
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.mouse_at = Instant::now();
+                this.navigating_with_keyboard = false;
                 if this.dragging_volume {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.volume_at(event.position.x, cx);
@@ -1879,7 +1935,7 @@ impl Render for Telinha {
             }));
         if !self.fullscreen {
             if self.connection == Connection::Connected {
-                root = root.child(self.top(window, cx));
+                root = root.child(self.top(cx));
             } else {
                 root = root.child(
                     div()
@@ -1889,14 +1945,12 @@ impl Render for Telinha {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(
-                            svg()
-                                .path("logo.svg")
-                                .w(px(82.))
-                                .h(px(25.))
-                                .text_color(rgb(FG)),
-                        )
+                        .child(crate::home_logo::wordmark(88., self.holiday))
                         .child(div().flex_1())
+                        .when(
+                            self.connection == Connection::Home && self.guest_prompt.is_none(),
+                            |row| row.children(home::community_button()),
+                        )
                         .child(self.account_bar(cx)),
                 );
             }
@@ -1918,9 +1972,10 @@ impl Render for Telinha {
         if let Some(error) = &self.auth_error {
             root = root.child(banner(error, true));
         }
-        if self.guest_prompt.is_some() {
-            if self.feedback_dialog.is_some() {
-                window.focus(&self.focus);
+        if let Some(prompt) = &mut self.guest_prompt {
+            if prompt.focus_requested {
+                window.focus(&self.entry_focus);
+                prompt.focus_requested = false;
             }
             root = root.child(self.guest_form(cx));
         } else {
@@ -1988,10 +2043,7 @@ impl Render for Telinha {
             && self.notice.is_none()
             && self.feedback.can_prompt_sharing(self.generation)
         {
-            root = root.child(deferred(self.sharing_feedback_card(cx)).with_priority(1));
-        }
-        if self.farewell_visible() {
-            root = root.child(deferred(self.farewell_card(cx)).with_priority(1));
+            root = root.child(deferred(self.sharing_feedback_card(window, cx)).with_priority(1));
         }
         if let Some((notice, _)) = &self.notice {
             root = root.child(
@@ -2000,11 +2052,7 @@ impl Render for Telinha {
                         .absolute()
                         .left_0()
                         .right_0()
-                        .bottom(px(if self.connection == Connection::Home {
-                            128.
-                        } else {
-                            88.
-                        }))
+                        .bottom(px(self.overlay_bottom(window)))
                         .flex()
                         .justify_center()
                         .child(
@@ -2039,6 +2087,8 @@ impl Render for Telinha {
                         .left_0()
                         .size_full()
                         .bg(rgba(0x101114CC))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .p_6()
                         .flex()
                         .items_center()
@@ -2052,9 +2102,65 @@ impl Render for Telinha {
     }
 }
 
+// GPUI synthesizes a click for Enter and Space on focused elements.
+fn keyboard_control(control: Stateful<Div>) -> Stateful<Div> {
+    control.tab_index(0).focus(focus_style)
+}
+
+fn focus_style(style: StyleRefinement) -> StyleRefinement {
+    style.shadow(vec![BoxShadow {
+        color: rgb(FOCUS).into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+    }])
+}
+
+fn disabled_button(button: Stateful<Div>) -> Stateful<Div> {
+    button.tab_stop(false).cursor_default().opacity(0.6)
+}
+
+fn move_tab(
+    key: &Keystroke,
+    window: &mut Window,
+    cx: &mut App,
+    scope: Option<&FocusHandle>,
+) -> bool {
+    if key.key != "tab" || key.modifiers.control || key.modifiers.platform || key.modifiers.alt {
+        return false;
+    }
+    let mut first = None;
+    loop {
+        if key.modifiers.shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        if scope.is_none_or(|handle| handle.contains_focused(window, cx)) {
+            break;
+        }
+        // Popovers can be painted after the rest of the window. Keep Tab
+        // inside a modal even when the tab order wraps through the stage.
+        let current = window.focused(cx);
+        if current == first {
+            if let Some(handle) = scope {
+                window.focus(handle);
+            }
+            break;
+        }
+        if first.is_none() {
+            first = current;
+        }
+    }
+    cx.stop_propagation();
+    window.prevent_default();
+    true
+}
+
 fn button_base(id: impl Into<ElementId>, primary: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .map(keyboard_control)
         .h(px(40.))
         .flex_shrink_0()
         .px_4()
@@ -2064,7 +2170,7 @@ fn button_base(id: impl Into<ElementId>, primary: bool) -> Stateful<Div> {
         .gap_2()
         .rounded(px(8.))
         .border_1()
-        .border_color(rgb(if primary { FG } else { LINE }))
+        .border_color(rgb(if primary { FG } else { CONTROL_LINE }))
         .bg(rgb(if primary { FG } else { BG }))
         .text_color(rgb(if primary { 0x1B1C1F } else { FG }))
         .text_sm()
@@ -2126,8 +2232,8 @@ fn discord_button(label: &'static str) -> Stateful<Div> {
         .bg(rgb(DISCORD))
         .border_color(rgb(DISCORD))
         .text_color(rgb(0xFFFFFF))
-        .hover(|style| style.bg(rgb(0x6571F5)))
-        .active(|style| style.bg(rgb(0x4752C4)))
+        .hover(|style| style.bg(rgb(DISCORD_HOVER)))
+        .active(|style| style.bg(rgb(DISCORD_PRESSED)))
         .child(icon("icons/arrow.svg", 16., 0xFFFFFF))
         .child(label)
 }
@@ -2154,7 +2260,7 @@ fn live_badge() -> Div {
         .h(px(30.))
         .rounded(px(6.))
         .bg(gpui::rgba(0xF0443A24))
-        .text_color(rgb(LIVE))
+        .text_color(rgb(LIVE_TEXT))
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .child(div().size(px(6.)).rounded_full().bg(rgb(LIVE)))
@@ -2175,8 +2281,46 @@ fn banner(message: &str, warning: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{button, button_with_icon, discord_button, quiet_button};
+    use super::*;
     use core::prelude::v1::test;
+
+    // Relative luminance of opaque sRGB colors, per WCAG 2.
+    fn luminance(rgb: u32) -> f64 {
+        let channel = |shift: u32| {
+            let c = f64::from((rgb >> shift) & 0xff) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    #[test]
+    fn text_and_focus_indicators_have_sufficient_contrast() {
+        let check = |fg, bg, minimum| {
+            let a = luminance(fg);
+            let b = luminance(bg);
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(
+                ratio >= minimum,
+                "#{fg:06x} on #{bg:06x} has contrast {ratio:.2}"
+            );
+        };
+        for bg in [STAGE, SUNK, BG, PANEL] {
+            for fg in [FG, MUTED, WARN, LIVE_TEXT] {
+                check(fg, bg, 4.5);
+            }
+            for indicator in [FOCUS, CONTROL_LINE] {
+                check(indicator, bg, 3.);
+            }
+        }
+        for bg in [DISCORD, DISCORD_HOVER, DISCORD_PRESSED] {
+            check(0xffffff, bg, 4.5);
+            check(FOCUS, bg, 3.);
+        }
+    }
 
     #[test]
     fn button_variants_register_hover_and_active_styles_once() {

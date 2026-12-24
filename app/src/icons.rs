@@ -10,6 +10,9 @@ pub const PATHS: &[&str] = &[
     "icons/fullscreen.svg",
     "icons/restore.svg",
     "icons/link.svg",
+    "icons/external.svg",
+    "icons/plus.svg",
+    "icons/exit.svg",
     "icons/copy.svg",
     "icons/refresh.svg",
     "icons/check.svg",
@@ -60,6 +63,13 @@ pub fn load(path: &str) -> Option<Vec<u8>> {
         "icons/restore.svg" => r#"<path d="M3 8h5V3M21 8h-5V3M8 21v-5H3M16 21v-5h5"/>"#,
         "icons/link.svg" => {
             r#"<path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"/>"#
+        }
+        "icons/external.svg" => {
+            r#"<path d="M14 4h6v6M20 4 10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5"/>"#
+        }
+        "icons/plus.svg" => r#"<path d="M12 5v14M5 12h14"/>"#,
+        "icons/exit.svg" => {
+            r#"<path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5M9 12h12m-4-4 4 4-4 4"/>"#
         }
         "icons/copy.svg" => {
             r#"<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4"/>"#

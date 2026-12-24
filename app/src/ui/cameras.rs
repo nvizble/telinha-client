@@ -174,7 +174,7 @@ impl Telinha {
         name: &str,
         avatar: Option<&str>,
         own: bool,
-        height: f32,
+        height: impl Into<Length>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = id.to_owned();
@@ -182,6 +182,7 @@ impl Telinha {
         let watching = !own && self.backend.media.watching.borrow().contains(id);
         div()
             .id(SharedString::from(format!("camera-{id}")))
+            .map(keyboard_control)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.focus_camera(&selected, cx);
@@ -189,7 +190,8 @@ impl Telinha {
             .relative()
             .w_full()
             .min_w_0()
-            .h(px(height))
+            .h(height.into())
+            .min_h_0()
             .flex_shrink_0()
             .rounded(px(10.))
             .overflow_hidden()
@@ -198,7 +200,7 @@ impl Telinha {
             .border_color(rgb(if self.camera_focus.track() == Some(id) {
                 FG
             } else {
-                LINE
+                CONTROL_LINE
             }))
             .flex()
             .items_center()
@@ -257,8 +259,7 @@ impl Telinha {
                             "icons/fullscreen.svg",
                             false,
                         )
-                        .w(px(30.))
-                        .h(px(28.))
+                        .size(px(34.))
                         .px_0()
                         .bg(gpui::rgba(0x17181ACC))
                         .on_click(cx.listener(
@@ -282,7 +283,7 @@ impl Telinha {
                     &camera.title,
                     camera.avatar_url.as_deref(),
                     false,
-                    height,
+                    px(height),
                     cx,
                 )
             })
@@ -293,7 +294,7 @@ impl Telinha {
                 tr!(common.you),
                 self.account.as_ref().map(|a| a.avatar_url.as_str()),
                 true,
-                height,
+                px(height),
                 cx,
             ));
         }
@@ -305,6 +306,8 @@ impl Telinha {
             !self.camera_loading && !self.camera_starting && self.camera_selected.is_some();
         let mut list = div()
             .id("camera-devices")
+            .track_scroll(&self.device_list.scroll)
+            .px_1()
             .w_full()
             .min_w_0()
             .min_h_0()
@@ -312,7 +315,7 @@ impl Telinha {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_3();
+            .gap_2();
         if self.camera_loading {
             list = list.child(
                 div()
@@ -346,44 +349,51 @@ impl Telinha {
         }
         for (index, device) in self.camera_devices.iter().enumerate() {
             let selected = self.camera_selected == Some(index);
+            let has_message = self.camera_loading || self.camera_error.is_some();
             list = list.child(
-                div()
-                    .id(("camera-device", index))
-                    .w_full()
-                    .min_w_0()
-                    .p_4()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(if selected { FG } else { LINE }))
-                    .bg(rgb(if selected { PANEL } else { SUNK }))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(PANEL)))
-                    .when(self.camera_starting, |card| {
-                        card.opacity(0.5).cursor_default()
-                    })
-                    .child(icon("icons/camera.svg", 24., FG))
+                self.device_list
+                    .row(index + usize::from(has_message), cx)
                     .child(
                         div()
-                            .flex_1()
+                            .id(("camera-device", index))
+                            .when(!self.camera_starting, keyboard_control)
+                            .w_full()
                             .min_w_0()
-                            .whitespace_normal()
-                            .child(device.name.clone()),
-                    )
-                    .when(selected, |card| {
-                        card.child(icon("icons/check.svg", 18., FG))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.camera_starting {
-                            this.camera_selected = Some(index);
-                            cx.notify();
-                        }
-                    })),
+                            .p_4()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(if selected { FG } else { CONTROL_LINE }))
+                            .bg(rgb(if selected { PANEL } else { SUNK }))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(PANEL)))
+                            .when(self.camera_starting, |card| {
+                                card.opacity(0.5).cursor_default()
+                            })
+                            .child(icon("icons/camera.svg", 24., FG))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .child(device.name.clone()),
+                            )
+                            .when(selected, |card| {
+                                card.child(icon("icons/check.svg", 18., FG))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.camera_starting {
+                                    this.camera_selected = Some(index);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             );
         }
         div()
+            .track_focus(&self.picker_focus)
             .flex_1()
             .min_h_0()
             .px_6()
@@ -433,9 +443,7 @@ impl Telinha {
                                     "icons/refresh.svg",
                                     false,
                                 )
-                                .when(self.camera_loading || self.camera_starting, |button| {
-                                    button.opacity(0.4)
-                                })
+                                .when(self.camera_loading || self.camera_starting, disabled_button)
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         if !this.camera_loading && !this.camera_starting {
@@ -456,7 +464,7 @@ impl Telinha {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
+                                    .text_size(px(13.))
                                     .line_height(px(18.))
                                     .whitespace_normal()
                                     .text_color(rgb(MUTED))
@@ -478,7 +486,7 @@ impl Telinha {
                                     "icons/camera.svg",
                                     true,
                                 )
-                                .when(!can_start, |button| button.opacity(0.45))
+                                .when(!can_start, disabled_button)
                                 .on_click(cx.listener(|this, _, _, cx| this.start_camera(cx))),
                             ),
                     ),

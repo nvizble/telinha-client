@@ -37,11 +37,12 @@ impl AssetSource for Assets {
         Ok(match path {
             "logo.svg" => Some(Cow::Borrowed(include_bytes!("../assets/logo.svg"))),
             "icon.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icon.svg"))),
+            "holiday-hat.svg" => Some(Cow::Borrowed(include_bytes!("../assets/holiday-hat.svg"))),
             _ => icons::load(path).map(Cow::Owned),
         })
     }
     fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(["logo.svg", "icon.svg"]
+        Ok(["logo.svg", "icon.svg", "holiday-hat.svg"]
             .into_iter()
             .chain(icons::PATHS.iter().copied())
             .map(Into::into)
@@ -126,7 +127,7 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| ui::Telinha::new(backend, link_input, initial, cx));
+                let view = cx.new(|cx| ui::Telinha::new(backend, link_input, initial, window, cx));
                 window.focus(&view.focus_handle(cx));
                 view
             },

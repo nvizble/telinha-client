@@ -1,13 +1,32 @@
 use super::*;
 
 impl Telinha {
+    pub(super) fn scroll_people(&self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let offset = self.participants_scroll.offset().y;
+        let bottom = -self.participants_scroll.max_offset().height;
+        let y = match key.key.as_str() {
+            "up" => offset + px(60.),
+            "down" => offset - px(60.),
+            "pageup" => offset + px(300.),
+            "pagedown" => offset - px(300.),
+            "home" => px(0.),
+            "end" => bottom,
+            _ => return false,
+        };
+        self.participants_scroll
+            .set_offset(point(px(0.), y.max(bottom).min(px(0.))));
+        cx.notify();
+        true
+    }
+
     pub(super) fn people_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.participants.len();
         let label = crate::locale::people_count(count);
         let mut anchor = div().relative().flex_shrink_0().child(
             div()
                 .id("participants-trigger")
-                .h(px(36.))
+                .map(keyboard_control)
+                .h(px(40.))
                 .px_3()
                 .rounded_full()
                 .flex()
@@ -21,8 +40,10 @@ impl Telinha {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.account_menu_open = false;
+                    this.audio_apps_open = false;
                     this.close_quality_menu();
                     this.participants_open = !this.participants_open;
+                    this.participants_scroll.set_offset(Point::default());
                     cx.notify();
                 }))
                 .child(icon("icons/people.svg", 16., MUTED))
@@ -50,6 +71,7 @@ impl Telinha {
                 .id("session-people-list")
                 .max_h(px(360.))
                 .overflow_y_scroll()
+                .track_scroll(&self.participants_scroll)
                 .p_2();
             for person in &self.participants {
                 let profile = current
