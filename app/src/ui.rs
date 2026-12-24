@@ -24,6 +24,8 @@ mod guest;
 mod home;
 mod people;
 mod picker;
+#[cfg(any(target_os = "windows", test))]
+mod playback_power;
 mod session_view;
 
 const BG: u32 = 0x2A2C30;
@@ -180,6 +182,8 @@ pub struct Telinha {
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
     dragging_volume: bool,
     fullscreen: bool,
+    #[cfg(target_os = "windows")]
+    playback_power: playback_power::Activity,
     controls_visible: bool,
     navigating_with_keyboard: bool,
     ghost_visible: bool,
@@ -297,6 +301,8 @@ impl Telinha {
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
             dragging_volume: false,
             fullscreen: false,
+            #[cfg(target_os = "windows")]
+            playback_power: Default::default(),
             controls_visible: true,
             navigating_with_keyboard: false,
             ghost_visible: true,
@@ -2023,6 +2029,15 @@ impl Render for Telinha {
                     } else if self.picker {
                         root = root.child(self.picker(window, cx));
                     } else {
+                        #[cfg(target_os = "windows")]
+                        if self.fullscreen
+                            && !self.reconnecting
+                            && !self.feedback_open
+                            && self.playback_power.due(Instant::now())
+                        {
+                            let frames = self.visible_video_frames();
+                            self.playback_power.present(window, frames);
+                        }
                         root = root.child(self.stage(window, cx));
                         if !self.fullscreen {
                             root = root.child(self.controls(window, cx));

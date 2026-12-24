@@ -41,6 +41,36 @@ impl Telinha {
             && page_range(self.gallery_page, self.tile_count()).contains(&self.streams.len())
     }
 
+    // Only sample the stage. Capturing a camera, a screen preview or an
+    // off-page tile in the background is not evidence of video playback.
+    #[cfg(target_os = "windows")]
+    pub(super) fn visible_video_frames(&self) -> [Option<usize>; GALLERY_PAGE_SIZE] {
+        let mut frames = [None; GALLERY_PAGE_SIZE];
+        if self.gallery || self.cameras_only() {
+            for (slot, tile) in frames.iter_mut().zip(self.visible_tiles()) {
+                let image = match tile {
+                    Tile::Screen(s) => self.screen_images.get(&s.id),
+                    Tile::OwnScreen => self.local_preview_image.as_ref(),
+                    Tile::Camera(c) => self.camera_images.get(&c.id),
+                    Tile::OwnCamera(id) => self.camera_images.get(id),
+                };
+                *slot = image.map(|image| image.id.0);
+            }
+        } else {
+            let image = if self.camera_focus.participant().is_some() {
+                self.camera_focus
+                    .track()
+                    .and_then(|id| self.camera_images.get(id))
+            } else if self.local_preview {
+                self.local_preview_image.as_ref()
+            } else {
+                self.image.as_ref()
+            };
+            frames[0] = image.map(|image| image.id.0);
+        }
+        frames
+    }
+
     pub(super) fn refresh_watch_plan(&mut self, cx: &mut Context<Self>) {
         self.gallery_page =
             page_range(self.gallery_page, self.tile_count()).start / GALLERY_PAGE_SIZE;

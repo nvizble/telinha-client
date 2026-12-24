@@ -44,6 +44,11 @@ ou **Sem áudio**. No macOS e no Wayland, escolha a qualidade e use
 - No controle de volume, as setas ajustam 5 pontos percentuais por vez.
   **Home** silencia e **End** ajusta para 100%.
 
+No Windows, a Telinha mantém a tela ligada enquanto há vídeo em reprodução
+em tela cheia, inclusive na galeria. Ao minimizar a janela, sair da tela
+cheia ou interromper o vídeo, o tempo de inatividade configurado no Windows
+volta a contar normalmente. O app não altera o plano de energia.
+
 ## Marca e comunidade
 
 O gorro aparece na marca dentro do app em 24 e 25 de dezembro, conforme a
