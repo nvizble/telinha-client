@@ -23,7 +23,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use telinha_shared::{Quality, RoomCode, SessionCredentials};
+use telinha_shared::{Avatar, Quality, RoomCode, SessionCredentials};
 use tokio::sync::{mpsc, watch};
 
 #[cfg(test)]
@@ -44,7 +44,7 @@ pub struct RemoteStream {
     pub id: String,
     pub title: String,
     pub participant: String,
-    pub avatar_url: Option<String>,
+    pub avatar_url: Avatar,
     pub kind: VideoKind,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -770,9 +770,7 @@ fn announce(
         format!("{name} · {}", publication.name())
     };
     let avatar_url = serde_json::from_str::<telinha_shared::UserProfile>(&participant.metadata())
-        .ok()
-        .map(|user| user.avatar_url)
-        .filter(|url| crate::account::avatar_url_is_valid(url));
+        .map_or(Avatar::Invalid, |user| user.avatar_url);
     events.send(Event::StreamAdded(RemoteStream {
         id: publication.sid().to_string(),
         title,

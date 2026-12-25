@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use telinha_shared::{CallStatus, LoginStart, LoginStatus, UserProfile};
+use telinha_shared::{AvatarUrl, CallStatus, LoginStart, LoginStatus, UserProfile};
 use tokio::sync::mpsc;
 
 pub enum Command {
@@ -13,7 +13,7 @@ pub enum Command {
     Restore(u64, String),
     Cancel(u64),
     Logout(u64),
-    Avatar(String),
+    Avatar(AvatarUrl),
     Discover(u64),
 }
 pub enum Event {
@@ -32,7 +32,7 @@ pub enum Event {
         retry_in: u64,
     },
     Avatar {
-        url: String,
+        url: AvatarUrl,
         width: u32,
         height: u32,
         bgra: Vec<u8>,
@@ -121,20 +121,8 @@ async fn checked(response: reqwest::Response) -> anyhow::Result<reqwest::Respons
     bail!(message)
 }
 
-pub fn avatar_url_is_valid(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("cdn.discordapp.com")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && (url.path().starts_with("/avatars/") || url.path().starts_with("/embed/avatars/"))
-    })
-}
-
-async fn load_avatar(http: reqwest::Client, url: String) -> anyhow::Result<Event> {
-    ensure!(avatar_url_is_valid(&url), tr!(account.invalid_avatar));
-    let mut response = http.get(&url).send().await?.error_for_status()?;
+async fn load_avatar(http: reqwest::Client, url: AvatarUrl) -> anyhow::Result<Event> {
+    let mut response = http.get(url.as_str()).send().await?.error_for_status()?;
     let mut bytes = vec![];
     while let Some(chunk) = response.chunk().await? {
         ensure!(

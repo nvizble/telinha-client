@@ -334,18 +334,13 @@ impl Telinha {
             grid = grid.child(match tile {
                 Tile::Screen(s) => self.gallery_screen_tile(Some(s), cx),
                 Tile::OwnScreen => self.gallery_screen_tile(None, cx),
-                Tile::Camera(c) => self.camera_tile(
-                    &c.id,
-                    &c.title,
-                    c.avatar_url.as_deref(),
-                    false,
-                    relative(1.),
-                    cx,
-                ),
+                Tile::Camera(c) => {
+                    self.camera_tile(&c.id, &c.title, &c.avatar_url, false, relative(1.), cx)
+                }
                 Tile::OwnCamera(id) => self.camera_tile(
                     id,
                     tr!(common.you),
-                    self.account.as_ref().map(|a| a.avatar_url.as_str()),
+                    self.own_avatar(),
                     true,
                     relative(1.),
                     cx,

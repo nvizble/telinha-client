@@ -142,7 +142,7 @@ impl Telinha {
                         .items_start()
                         .gap_3()
                         .child(self.avatar(
-                            profile.map(|profile| profile.avatar_url.as_str()),
+                            profile.map_or(&Avatar::Invalid, |profile| &profile.avatar_url),
                             name,
                             34.,
                         ))

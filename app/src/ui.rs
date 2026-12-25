@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use telinha_shared::{
-    CODE_ALPHABET, CODE_LENGTH, CallStatus, CallUnavailable, DiscordCall, Quality, RoomCode,
+    Avatar, AvatarUrl, CODE_ALPHABET, CODE_LENGTH, CallStatus, CallUnavailable, DiscordCall,
+    Quality, RoomCode,
 };
 
 mod audio_selection;
@@ -195,8 +196,8 @@ pub struct Telinha {
     auth_busy: bool,
     auth_error: Option<String>,
     pending_link: Option<String>,
-    avatars: HashMap<String, Arc<RenderImage>>,
-    avatar_requests: HashSet<String>,
+    avatars: HashMap<AvatarUrl, Arc<RenderImage>>,
+    avatar_requests: HashSet<AvatarUrl>,
     call_status: Option<CallStatus>,
     call_error: Option<String>,
     call_inflight: bool,
@@ -672,9 +673,7 @@ impl Telinha {
                     }
                 }
                 Event::StreamAdded(stream) => {
-                    if let Some(url) = &stream.avatar_url {
-                        self.request_avatar(url);
-                    }
+                    self.request_avatar(&stream.avatar_url);
                     let id = stream.id.clone();
                     if stream.kind == VideoKind::Camera {
                         if self.camera_focus.added(&stream) {
@@ -1595,17 +1594,20 @@ impl Telinha {
         .detach();
     }
 
-    fn request_avatar(&mut self, url: &str) {
-        if self.avatar_requests.len() < 128 && self.avatar_requests.insert(url.to_owned()) {
+    fn request_avatar(&mut self, avatar: &Avatar) {
+        if let Avatar::Valid(url) = avatar
+            && self.avatar_requests.len() < 128
+            && self.avatar_requests.insert(url.clone())
+        {
             let _ = self
                 .backend
                 .account
                 .commands
-                .send(crate::account::Command::Avatar(url.to_owned()));
+                .send(crate::account::Command::Avatar(url.clone()));
         }
     }
 
-    fn avatar(&self, url: Option<&str>, name: &str, size: f32) -> AnyElement {
+    fn avatar(&self, avatar: &Avatar, name: &str, size: f32) -> AnyElement {
         let frame = div()
             .size(px(size))
             .flex_shrink_0()
@@ -1616,7 +1618,11 @@ impl Telinha {
             .items_center()
             .justify_center()
             .text_size(px(size * 0.44));
-        if let Some(image) = url.and_then(|url| self.avatars.get(url)) {
+        let image = match avatar {
+            Avatar::Valid(url) => self.avatars.get(url),
+            Avatar::Invalid => None,
+        };
+        if let Some(image) = image {
             frame
                 .child(
                     img(image.clone())
@@ -1636,6 +1642,12 @@ impl Telinha {
                 )
                 .into_any_element()
         }
+    }
+
+    fn own_avatar(&self) -> &Avatar {
+        self.account
+            .as_ref()
+            .map_or(&Avatar::Invalid, |account| &account.avatar_url)
     }
 
     fn account_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1666,7 +1678,7 @@ impl Telinha {
                         }
                         cx.notify();
                     }))
-                    .child(self.avatar(Some(&user.avatar_url), &user.display_name, 28.))
+                    .child(self.avatar(&user.avatar_url, &user.display_name, 28.))
                     .child(
                         div()
                             .max_w(px(136.))

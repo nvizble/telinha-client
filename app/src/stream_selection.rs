@@ -210,7 +210,7 @@ mod tests {
             id: id.into(),
             participant: participant.into(),
             title: "Same display name".into(),
-            avatar_url: None,
+            avatar_url: telinha_shared::Avatar::Invalid,
             kind: VideoKind::Screen,
         }
     }
