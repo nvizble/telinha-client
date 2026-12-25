@@ -309,8 +309,7 @@ impl Telinha {
                 let target = call.clone();
                 let mut peers = div().flex().items_center().gap_2();
                 for peer in call.participants.iter().take(5) {
-                    peers =
-                        peers.child(self.avatar(Some(&peer.avatar_url), &peer.display_name, 28.));
+                    peers = peers.child(self.avatar(&peer.avatar_url, &peer.display_name, 28.));
                 }
                 content = content
                     .when(!call.participants.is_empty(), |column| {

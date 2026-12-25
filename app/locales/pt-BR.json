@@ -4,7 +4,6 @@
     "checking_call_failed": "Não foi possível conferir sua call. Tentando novamente…",
     "connecting": "Conectando sua conta…",
     "https_required": "O servidor precisa usar HTTPS.",
-    "invalid_avatar": "Avatar inválido",
     "invalid_login_url": "O servidor enviou um endereço de login inválido.",
     "leave_first": "Saia da sessão para desconectar sua conta.",
     "login_error": "Não deu para concluir o login. {error}",

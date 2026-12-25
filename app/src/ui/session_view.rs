@@ -339,7 +339,7 @@ impl Telinha {
                             .items_center()
                             .gap_2()
                             .text_sm()
-                            .child(self.avatar(stream.avatar_url.as_deref(), &stream.title, 24.))
+                            .child(self.avatar(&stream.avatar_url, &stream.title, 24.))
                             .child(div().max_w(px(260.)).truncate().child(stream.title.clone()))
                             .child(div().ml_1().size(px(6.)).rounded_full().bg(rgb(LIVE))),
                     );
@@ -585,11 +585,7 @@ impl Telinha {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(self.avatar(
-                                        stream.avatar_url.as_deref(),
-                                        &stream.title,
-                                        28.,
-                                    ))
+                                    .child(self.avatar(&stream.avatar_url, &stream.title, 28.))
                                     .child(
                                         div()
                                             .flex_1()

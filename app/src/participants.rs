@@ -86,7 +86,9 @@ mod tests {
                 id: id.into(),
                 username: "joao".into(),
                 display_name: "João".into(),
-                avatar_url: "https://cdn.discordapp.com/embed/avatars/0.png".into(),
+                avatar_url: "https://cdn.discordapp.com/embed/avatars/0.png"
+                    .to_owned()
+                    .into(),
             })
             .unwrap(),
         }

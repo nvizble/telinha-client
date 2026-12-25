@@ -17,7 +17,7 @@ impl Telinha {
             id: id.clone(),
             title: tr!(common.you).into(),
             participant: OWN_CAMERA.into(),
-            avatar_url: self.account.as_ref().map(|a| a.avatar_url.clone()),
+            avatar_url: self.own_avatar().clone(),
             kind: VideoKind::Camera,
         })
     }
@@ -172,7 +172,7 @@ impl Telinha {
         &self,
         id: &str,
         name: &str,
-        avatar: Option<&str>,
+        avatar: &Avatar,
         own: bool,
         height: impl Into<Length>,
         cx: &mut Context<Self>,
@@ -281,7 +281,7 @@ impl Telinha {
                 self.camera_tile(
                     &camera.id,
                     &camera.title,
-                    camera.avatar_url.as_deref(),
+                    &camera.avatar_url,
                     false,
                     px(height),
                     cx,
@@ -292,7 +292,7 @@ impl Telinha {
             tiles.push(self.camera_tile(
                 id,
                 tr!(common.you),
-                self.account.as_ref().map(|a| a.avatar_url.as_str()),
+                self.own_avatar(),
                 true,
                 px(height),
                 cx,

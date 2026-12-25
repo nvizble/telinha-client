@@ -175,7 +175,59 @@ pub struct UserProfile {
     pub id: String,
     pub username: String,
     pub display_name: String,
-    pub avatar_url: String,
+    pub avatar_url: Avatar,
+}
+
+/// An `https` Discord CDN avatar. Metadata comes from other participants, so
+/// any other URL could be used to track whoever loads it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AvatarUrl(url::Url);
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("Avatar inválido")]
+pub struct AvatarUrlError;
+
+impl AvatarUrl {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl FromStr for AvatarUrl {
+    type Err = AvatarUrlError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let url = url::Url::parse(s).map_err(|_| AvatarUrlError)?;
+        let valid = url.scheme() == "https"
+            && url.host_str() == Some("cdn.discordapp.com")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && (url.path().starts_with("/avatars/") || url.path().starts_with("/embed/avatars/"));
+        valid.then_some(Self(url)).ok_or(AvatarUrlError)
+    }
+}
+
+/// Stays a string in JSON. An invalid URL does not discard the profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum Avatar {
+    Valid(AvatarUrl),
+    Invalid,
+}
+
+impl From<String> for Avatar {
+    fn from(value: String) -> Self {
+        value.parse().map_or(Self::Invalid, Self::Valid)
+    }
+}
+
+impl From<Avatar> for String {
+    fn from(avatar: Avatar) -> Self {
+        match avatar {
+            Avatar::Valid(url) => url.0.into(),
+            Avatar::Invalid => String::new(),
+        }
+    }
 }
 
 /// Discord identity comes from the server-issued token, never display metadata.
@@ -216,17 +268,6 @@ pub fn session_profile(identity: &str, metadata: &str) -> Option<UserProfile> {
     }
     if profile.display_name.is_empty() {
         return None;
-    }
-    let valid_avatar = url::Url::parse(&profile.avatar_url).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("cdn.discordapp.com")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && (url.path().starts_with("/avatars/") || url.path().starts_with("/embed/avatars/"))
-    });
-    if !valid_avatar {
-        profile.avatar_url.clear();
     }
     Some(profile)
 }
@@ -415,12 +456,16 @@ mod tests {
             id: "123".into(),
             username: "joao".into(),
             display_name: "João\n\u{1b}".into(),
-            avatar_url: "https://example.com/tracker.png".into(),
+            avatar_url: Avatar::Invalid,
         };
-        let metadata = serde_json::to_string(&profile).unwrap();
+        let metadata = serde_json::to_string(&profile).unwrap().replace(
+            r#""avatarUrl":"""#,
+            r#""avatarUrl":"https://example.com/tracker.png""#,
+        );
+        assert!(metadata.contains("tracker.png"));
         let safe = session_profile("discord:123:connection", &metadata).unwrap();
         assert_eq!(safe.display_name, "João");
-        assert!(safe.avatar_url.is_empty());
+        assert_eq!(safe.avatar_url, Avatar::Invalid);
         for identity in [
             "guest",
             "discord:123",
@@ -431,6 +476,36 @@ mod tests {
         }
         assert!(session_profile("discord:123:connection", &" ".repeat(4097)).is_none());
     }
+
+    #[test]
+    fn avatar_accepts_only_discord_images_and_stays_a_json_string() {
+        for valid in [
+            "https://cdn.discordapp.com/avatars/1/a.png?size=64",
+            "https://cdn.discordapp.com/embed/avatars/0.png",
+        ] {
+            let json = serde_json::to_string(valid).unwrap();
+            let avatar: Avatar = serde_json::from_str(&json).unwrap();
+            assert_eq!(avatar, Avatar::Valid(valid.parse().unwrap()));
+            assert_eq!(serde_json::to_string(&avatar).unwrap(), json);
+        }
+        for invalid in [
+            "",
+            "avatar.png",
+            "http://cdn.discordapp.com/avatars/1/a.png",
+            "https://example.com/avatars/1/a.png",
+            "https://cdn.discordapp.com.example.com/avatars/1/a.png",
+            "https://cdn.discordapp.com:8443/avatars/1/a.png",
+            "https://user@cdn.discordapp.com/avatars/1/a.png",
+            "https://:pass@cdn.discordapp.com/avatars/1/a.png",
+            "https://cdn.discordapp.com/attachments/1/a.png",
+            "https://cdn.discordapp.com/avatars/../attachments/a.png",
+        ] {
+            let avatar = Avatar::from(invalid.to_owned());
+            assert_eq!(avatar, Avatar::Invalid, "{invalid}");
+            assert_eq!(serde_json::to_string(&avatar).unwrap(), r#""""#);
+        }
+    }
+
     #[test]
     fn people_count_merges_devices_but_preserves_accounts_and_guests() {
         let mac = "discord:123456:mac-connection";
