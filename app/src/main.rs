@@ -110,7 +110,8 @@ fn main() -> anyhow::Result<()> {
         ]);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit();
+                // Quitting inside this callback panics in GPUI's X11 client.
+                cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
             }
         })
         .detach();
@@ -135,5 +136,12 @@ fn main() -> anyhow::Result<()> {
         .expect("janela da telinha");
         cx.activate(true);
     });
+    // PipeWire threads may still be running. Skip exit handlers, which unload
+    // the OpenGL state those threads use and abort the process.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::_exit(0)
+    }
+    #[cfg(not(target_os = "linux"))]
     Ok(())
 }
