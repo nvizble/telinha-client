@@ -109,7 +109,8 @@ fn main() -> anyhow::Result<()> {
         ]);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit();
+                // Quitting inside this callback panics in GPUI's X11 client.
+                cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
             }
         })
         .detach();
