@@ -128,7 +128,15 @@ cargo build --locked --release -p telinha
 
 No Wayland, escolha a fonte pelo portal do sistema. No X11, o app lista janelas e
 telas sem prévias. O compartilhamento envia somente vídeo, sem áudio.
-Ainda não há pacote, registro do protocolo `telinha://` nem atualização automática.
+Ainda não há pacote nem atualização automática.
+
+Para abrir links `telinha://` com esse build, rode o script abaixo. Ele não precisa
+de root e também coloca a telinha no menu de aplicativos. O script aceita o caminho
+de outro executável como argumento. Se mover a pasta, rode de novo.
+
+```sh
+./scripts/install_linux.sh
+```
 
 No primeiro build, o Cargo baixa dependências e o SDK nativo WebRTC. Reserve
 vários GB de disco, conexão com a internet e alguns minutos para a compilação.
