@@ -7,6 +7,7 @@ use std::sync::{
 
 pub(super) struct Input {
     pcm: Producer<i16>,
+    channels: usize,
     written: u64,
     discard_before: Arc<AtomicU64>,
 }
@@ -34,6 +35,7 @@ pub(super) fn buffer(rate: u32, channels: u16) -> (Input, Output) {
     (
         Input {
             pcm: producer,
+            channels,
             written: 0,
             discard_before: discard_before.clone(),
         },
@@ -54,14 +56,41 @@ pub(super) fn buffer(rate: u32, channels: u16) -> (Input, Output) {
 }
 
 impl Input {
-    pub fn push(&mut self, samples: &[i16]) {
-        // A decoded frame always contains whole interleaved channel frames.
-        if self.pcm.push_entire_slice(samples).is_ok() {
-            self.written += samples.len() as u64;
-        } else {
-            // A stalled device should rejoin live audio when it resumes.
-            self.discard_queued();
+    pub fn push(&mut self, samples: &[i16], source_channels: usize) {
+        if !(1..=2).contains(&source_channels) || !samples.len().is_multiple_of(source_channels) {
+            return;
         }
+        if source_channels == self.channels {
+            if self.pcm.push_entire_slice(samples).is_ok() {
+                self.written += samples.len() as u64;
+            } else {
+                self.discard_queued();
+            }
+            return;
+        }
+
+        // One decoded frame must take one device frame, even on 5.1/7.1 outputs.
+        // write_chunk zeroes the other channels. Both slices end on frame boundaries
+        // because the ring capacity and every write are multiples of self.channels.
+        let count = samples.len() / source_channels * self.channels;
+        let Ok(mut chunk) = self.pcm.write_chunk(count) else {
+            self.discard_queued();
+            return;
+        };
+        let (head, tail) = chunk.as_mut_slices();
+        let frames = head
+            .chunks_exact_mut(self.channels)
+            .chain(tail.chunks_exact_mut(self.channels));
+        for (src, dst) in samples.chunks_exact(source_channels).zip(frames) {
+            if self.channels == 1 {
+                dst[0] = ((i32::from(src[0]) + i32::from(src[1])) / 2) as i16;
+            } else {
+                dst[0] = src[0];
+                dst[1] = src[source_channels - 1];
+            }
+        }
+        chunk.commit_all();
+        self.written += count as u64;
     }
 
     pub fn discard_queued(&self) {
@@ -145,7 +174,7 @@ mod tests {
                 _ => 1,
             };
             for _ in 0..packets {
-                input.push(&block);
+                input.push(&block, 2);
             }
             output.render(&mut rendered, 0.5, |s| s);
             if tick >= 4 {
@@ -161,7 +190,7 @@ mod tests {
         let (mut input, mut output) = buffer(48000, 1);
         let mut out = [0.; 480];
         for _ in 0..4 {
-            input.push(&[16384; 480]);
+            input.push(&[16384; 480], 1);
         }
         for _ in 0..4 {
             output.render(&mut out, 1., |s| s);
@@ -172,11 +201,11 @@ mod tests {
         assert!(out.windows(2).all(|pair| pair[0] >= pair[1]));
         assert_eq!(out[95..], [0.; 385]);
         for _ in 0..3 {
-            input.push(&[-16384; 480]);
+            input.push(&[-16384; 480], 1);
             output.render(&mut out, 1., |s| s);
             assert_eq!(out, [0.; 480]);
         }
-        input.push(&[-16384; 480]);
+        input.push(&[-16384; 480], 1);
         output.render(&mut out, 1., |s| s);
         assert!(out[0] > -0.01);
         assert_eq!(out[95], -0.5);
@@ -185,17 +214,53 @@ mod tests {
     #[test]
     fn device_stall_and_fast_reselection_discard_only_stale_audio() {
         let (mut input, mut output) = buffer(44100, 2);
-        input.push(&stereo(-10000, 20000, 8820));
-        input.push(&stereo(-10000, 20000, 441)); // Device stalled at the capacity limit.
+        input.push(&stereo(-10000, 20000, 8820), 2);
+        input.push(&stereo(-10000, 20000, 441), 2); // Device stalled at the capacity limit.
         let mut out = [0.; 512];
         output.render(&mut out, 1., |s| s);
         assert_eq!(out, [0.; 512]);
-        input.push(&stereo(-10000, 20000, 441));
+        input.push(&stereo(-10000, 20000, 441), 2);
         input.discard_queued();
-        input.push(&stereo(20000, -10000, 2205));
+        input.push(&stereo(20000, -10000, 2205), 2);
         output.render(&mut out, 1., |s| s);
         assert!(out.chunks_exact(2).all(|f| f[0] > 0. && f[1] < 0.));
         output.render(&mut out, 0., |s| s);
         assert_eq!(out, [0.; 512]);
+    }
+
+    #[test]
+    fn mono_and_stereo_keep_their_duration_on_surround_outputs() {
+        for channels in [2, 6, 8] {
+            let (mut input, mut output) = buffer(48000, channels);
+            let mut out = vec![0.; 480 * usize::from(channels)];
+            let stereo_block = stereo(16384, -8192, 480);
+            for tick in 0..120 {
+                if tick < 60 {
+                    input.push(&[16384; 480], 1);
+                } else {
+                    input.push(&stereo_block, 2);
+                }
+                output.render(&mut out, 1., |s| s);
+                if tick >= 4 {
+                    // Three blocks stay queued after start. The switch must be sample-aligned.
+                    let right = if tick < 63 { 0.5 } else { -0.25 };
+                    for frame in out.chunks_exact(usize::from(channels)) {
+                        assert_eq!(&frame[..2], &[0.5, right]);
+                        assert!(frame[2..].iter().all(|&s| s == 0.));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn downmixes_to_mono_without_overflow_or_partial_frames() {
+        let (mut input, mut output) = buffer(48000, 1);
+        input.push(&[1000; 521], 2);
+        input.push(&[1000; 480], 0);
+        input.push(&stereo(30000, 20000, 1920), 2);
+        let mut out = [0.; 480];
+        output.render(&mut out, 1., |s| s);
+        assert_eq!(out[95..], [25000. / 32768.; 385]);
     }
 }

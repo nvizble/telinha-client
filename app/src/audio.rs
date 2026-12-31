@@ -143,13 +143,15 @@ pub async fn play(
             }
         })?;
     let (rate, channels, mut input) = rx.await?.map_err(anyhow::Error::msg)?;
-    let mut audio = NativeAudioStream::new(track.rtc_track(), rate as i32, channels as i32);
+    // WebRTC can remix to mono or stereo. Keep CPAL's native device layout.
+    let mut audio =
+        NativeAudioStream::new(track.rtc_track(), rate as i32, i32::from(channels.min(2)));
     while let Some(frame) = audio.next().await {
         if selected.lock().as_deref() != Some(&participant) {
             input.discard_queued();
             continue;
         }
-        input.push(&frame.data);
+        input.push(&frame.data, frame.num_channels as usize);
     }
     Ok(())
 }
